@@ -1,6 +1,5 @@
 import streamlit as st
 import yfinance as yf
-import pandas_ta as ta
 import FinanceDataReader as fdr
 import json
 import requests
@@ -33,10 +32,59 @@ st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO]")
 
 if 'portfolio' not in st.session_state:
     st.session_state.portfolio = {
-        "cash": 10000000,   # 반자동 모의투자 테스트용 초기 예수금 1,000만 원
-        "holdings": {},     # {종목명: {"qty": int, "avg_price": float, "tp": float, "sl": float, "mode": str}}
-        "history": []       # 자동 익절/손절 및 매수 기록
+        "cash": 10000000,
+        "holdings": {},
+        "history": []
     }
+
+# ==========================================
+# 0-1. 순수 Pandas 보조지표 계산기 (pandas-ta 불필요 · 충돌 0%)
+# ==========================================
+def add_technical_indicators(df_in):
+    d = df_in.copy()
+    close = d['Close'].astype(float)
+    high = d['High'].astype(float)
+    low = d['Low'].astype(float)
+    vol = d['Volume'].astype(float) if 'Volume' in d.columns else pd.Series(0.0, index=d.index)
+
+    # EMA 20
+    d['EMA_20'] = close.ewm(span=20, adjust=False).mean()
+
+    # MACD (12, 26, 9)
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    d['MACD_12_26_9'] = ema12 - ema26
+    d['MACDs_12_26_9'] = d['MACD_12_26_9'].ewm(span=9, adjust=False).mean()
+
+    # RSI (14)
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(window=14).mean()
+    loss = (-delta.clip(upper=0)).rolling(window=14).mean()
+    d['RSI_14'] = 100 - (100 / (1 + (gain / loss.replace(0, 1e-9))))
+
+    # OBV
+    direction = close.diff().apply(lambda x: 1.0 if x > 0 else (-1.0 if x < 0 else 0.0))
+    d['OBV'] = (direction * vol).cumsum()
+
+    # ATR (14)
+    prev_close = close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    d['ATRr_14'] = tr.rolling(window=14).mean()
+
+    # 일목균형표 구름대 (선행스팬 A, B)
+    tenkan = (high.rolling(window=9).max() + low.rolling(window=9).min()) / 2
+    kijun = (high.rolling(window=26).max() + low.rolling(window=26).min()) / 2
+    d['ISA_9'] = ((tenkan + kijun) / 2).shift(26)
+    d['ISB_26'] = ((high.rolling(window=52).max() + low.rolling(window=52).min()) / 2).shift(26)
+
+    # VWAP & 볼린저 밴드
+    d['VWAP'] = (close * vol).cumsum() / vol.cumsum().replace(0, 1e-9) if 'Volume' in d.columns else 0
+    d['BB_Middle'] = close.rolling(window=20).mean()
+    d['BB_Std'] = close.rolling(window=20).std()
+    d['BB_Upper'] = d['BB_Middle'] + (2 * d['BB_Std'])
+    d['BB_Lower'] = d['BB_Middle'] - (2 * d['BB_Std'])
+
+    return d
 
 # ==========================================
 # 1. 히스토리(스냅샷) 저장 및 불러오기
@@ -105,7 +153,7 @@ def fetch_detailed_news(query, max_items=12):
         return []
 
 # ==========================================
-# 2-1. [1단계 신규] 매크로 시장 온도계 (ON/OFF 스위치) 엔진 (토큰 0원)
+# 2-1. [1단계] 매크로 시장 온도계 (ON/OFF 스위치) 엔진 (토큰 0원)
 # ==========================================
 @st.cache_data(ttl=600)
 def load_macro_dashboard():
@@ -138,7 +186,6 @@ def load_macro_dashboard():
         except Exception:
             macro_info[label] = {"price": None, "chg_pct": 0.0, "above_ema20": True}
 
-    # 시장 온도계 규칙 기반 판정 (-4 ~ +4)
     ks = macro_info["코스피"]
     if ks["price"] is not None:
         if ks["above_ema20"]:
@@ -331,17 +378,14 @@ if st.sidebar.button("🔄 실시간 시세 즉시 업데이트", type="primary"
     st.rerun()
 
 # ==========================================
-# 5. 안정화된 데이터 로드 엔진 & 펀더멘털 & 프로 지표 & 백테스트
+# 5. 안정화된 데이터 로드 엔진 & 펀더멘털 & 백테스트
 # ==========================================
 @st.cache_data(ttl=60)
-def load_stable_data(symbol, period, interval):
+def load_stable_data(symbol, period, interval, name_for_news):
     if not symbol: return None, [], {}
     
     try:
-        session = requests.Session()
-        session.headers.update({'User-Agent': 'Mozilla/5.0'})
-        
-        ticker = yf.Ticker(symbol, session=session)
+        ticker = yf.Ticker(symbol)
         df = ticker.history(period=period, interval=interval)
         
         if df.empty or len(df) < 10:
@@ -357,30 +401,11 @@ def load_stable_data(symbol, period, interval):
                 "PBR (주가순자산비율)": round(info.get("priceToBook"), 2) if info.get("priceToBook") else "N/A",
                 "ROE (자기자본이익률)": f"{round(info.get('returnOnEquity', 0) * 100, 2)}%" if info.get("returnOnEquity") else "N/A"
             }
-        except:
+        except Exception:
             financials = {"PER": "조회 불가", "PBR": "조회 불가", "ROE": "조회 불가"}
 
-        df.ta.rsi(length=14, append=True)
-        df.ta.macd(fast=12, slow=26, signal=9, append=True)
-        df.ta.ema(length=20, append=True)
-        df.ta.stoch(length=14, append=True)
-        df.ta.obv(append=True)
-        df.ta.cci(length=14, append=True)
-        df.ta.atr(length=14, append=True)
-        
-        try:
-            ichi = ta.ichimoku(df['High'], df['Low'], df['Close'])[0]
-            df = df.join(ichi)
-        except Exception:
-            pass
-        
-        df['VWAP'] = (df['Close'] * df['Volume']).cumsum() / df['Volume'].cumsum() if 'Volume' in df.columns else 0
-        df['BB_Middle'] = df['Close'].rolling(window=20).mean()
-        df['BB_Std'] = df['Close'].rolling(window=20).std()
-        df['BB_Upper'] = df['BB_Middle'] + (2 * df['BB_Std'])
-        df['BB_Lower'] = df['BB_Middle'] - (2 * df['BB_Std'])
-        
-        news_titles = fetch_realtime_news(display_name.split()[0])
+        df = add_technical_indicators(df)
+        news_titles = fetch_realtime_news(name_for_news)
         return df, news_titles, financials
     except Exception:
         return None, [], {}
@@ -392,9 +417,14 @@ def get_historical_hit_rate(symbol):
         df_1y = yf.Ticker(symbol).history(period="1y", interval="1d")
         if df_1y.empty or len(df_1y) < 40: return None
         
-        df_1y.ta.ema(length=20, append=True)
-        df_1y.ta.macd(fast=12, slow=26, signal=9, append=True)
-        df_1y = df_1y.dropna()
+        close = df_1y['Close'].astype(float)
+        df_1y['EMA_20'] = close.ewm(span=20, adjust=False).mean()
+        ema12 = close.ewm(span=12, adjust=False).mean()
+        ema26 = close.ewm(span=26, adjust=False).mean()
+        df_1y['MACD_12_26_9'] = ema12 - ema26
+        df_1y['MACDs_12_26_9'] = df_1y['MACD_12_26_9'].ewm(span=9, adjust=False).mean()
+
+        df_1y = df_1y.dropna(subset=['Close', 'EMA_20', 'MACD_12_26_9', 'MACDs_12_26_9'])
         if len(df_1y) < 15: return None
         
         df_1y['future_5d_ret'] = (df_1y['Close'].shift(-5) - df_1y['Close']) / df_1y['Close'] * 100
@@ -525,7 +555,7 @@ def evaluate_trade_signal(df_in, target_rr=1.5):
     }
 
 macro_data = load_macro_dashboard()
-df, news_list, financial_data = load_stable_data(user_input_ticker, period_str, interval_str)
+df, news_list, financial_data = load_stable_data(user_input_ticker, period_str, interval_str, display_name.split()[0])
 
 if df is None or df.empty:
     st.warning(f"⚠️ '{display_name}' 데이터를 불러올 수 없습니다. 시장이 닫혀있거나 종목 코드를 확인하세요.")
@@ -535,7 +565,7 @@ latest = df.iloc[-1]
 current_price = round(float(latest['Close']), 2)
 fmt_price = lambda p: f"{int(round(p)):,}원" if currency_symbol == "원" else f"${p:,.2f}"
 
-# --- [3단계 신규] 반자동 주문 자동 청산(익절/손절) 감시 트리거 ---
+# --- [3단계] 반자동 주문 자동 청산(익절/손절) 감시 트리거 ---
 auto_exit_msg = None
 port_ref = st.session_state.portfolio
 if display_name in port_ref["holdings"]:
@@ -575,10 +605,10 @@ if display_name in port_ref["holdings"]:
 # ==========================================
 # 5-1. 차트 기반 진입/손절/목표가 및 퀀트 점수 영수증 자동 계산
 # ==========================================
-rsi_val = float(latest.get('RSI_14', 50))
-macd_val = float(latest.get('MACD_12_26_9', 0))
-macd_sig = float(latest.get('MACDs_12_26_9', 0))
-ema_20 = float(latest.get('EMA_20', current_price))
+rsi_val = float(latest.get('RSI_14', 50)) if pd.notna(latest.get('RSI_14')) else 50.0
+macd_val = float(latest.get('MACD_12_26_9', 0)) if pd.notna(latest.get('MACD_12_26_9')) else 0.0
+macd_sig = float(latest.get('MACDs_12_26_9', 0)) if pd.notna(latest.get('MACDs_12_26_9')) else 0.0
+ema_20 = float(latest.get('EMA_20', current_price)) if pd.notna(latest.get('EMA_20')) else current_price
 
 ret_5d = round(((current_price - float(df['Close'].iloc[-6])) / float(df['Close'].iloc[-6])) * 100, 2) if len(df) >= 6 else 0.0
 avg_vol_20 = float(df['Volume'].iloc[-21:-1].mean()) if len(df) >= 21 else float(df['Volume'].mean())
@@ -752,14 +782,9 @@ if app_mode == "📊 실시간 분석 모드":
         if use_ema and 'EMA_20' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['EMA_20'], mode='lines', line=dict(color='blue', width=1.5)), row=1, col=1)
         if use_vwap and 'VWAP' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['VWAP'], mode='lines', line=dict(color='orange', width=1.5)), row=1, col=1)
 
-        if use_ichimoku:
-            try:
-                isa_col = [c for c in df.columns if c.startswith('ISA_')][0]
-                isb_col = [c for c in df.columns if c.startswith('ISB_')][0]
-                fig.add_trace(go.Scatter(x=df.index, y=df[isa_col], mode='lines', line=dict(width=0), showlegend=False), row=1, col=1)
-                fig.add_trace(go.Scatter(x=df.index, y=df[isb_col], mode='lines', fill='tonexty', fillcolor='rgba(0,200,0,0.12)', line=dict(width=0), name='일목 구름대'), row=1, col=1)
-            except Exception:
-                pass
+        if use_ichimoku and 'ISA_9' in df.columns and 'ISB_26' in df.columns:
+            fig.add_trace(go.Scatter(x=df.index, y=df['ISA_9'], mode='lines', line=dict(width=0), showlegend=False), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=df['ISB_26'], mode='lines', fill='tonexty', fillcolor='rgba(0,200,0,0.12)', line=dict(width=0), name='일목 구름대'), row=1, col=1)
 
         if show_trade_lines:
             fig.add_hrect(y0=current_price, y1=take_profit, fillcolor="green", opacity=0.08, layer="below", line_width=0, row=1, col=1)
@@ -812,21 +837,16 @@ if app_mode == "📊 실시간 분석 모드":
             else:
                 explanations.append(f"📉 **EMA 20일선 ({fmt_price(e20)}):** 현재 주가가 20일선 **아래**에 있습니다. 단기 약세 구간이며, 반등 시 20일선이 저항선으로 작용할 수 있습니다.")
 
-        if use_ichimoku:
-            try:
-                isa_col = [c for c in df.columns if c.startswith('ISA_')][0]
-                isb_col = [c for c in df.columns if c.startswith('ISB_')][0]
-                isa_v, isb_v = float(latest[isa_col]), float(latest[isb_col])
-                if pd.notna(isa_v) and pd.notna(isb_v):
-                    cloud_top, cloud_bot = max(isa_v, isb_v), min(isa_v, isb_v)
-                    if current_price > cloud_top:
-                        explanations.append(f"☁️ **일목균형표 (구름대 상단 {fmt_price(cloud_top)}):** 주가가 구름대 **위**에 안착한 강세 구간입니다. 구름대가 주가를 받쳐주는 든든한 방석(지지선) 역할을 합니다.")
-                    elif current_price < cloud_bot:
-                        explanations.append(f"☁️ **일목균형표 (구름대 하단 {fmt_price(cloud_bot)}):** 주가가 구름대 **아래**에 있는 약세 구간입니다. 구름대가 매물벽(천장) 역할을 하므로 돌파 전까지는 신중해야 합니다.")
-                    else:
-                        explanations.append(f"☁️ **일목균형표 (구름대 내부):** 주가가 구름대 **안**에서 방향을 탐색 중입니다. 상단({fmt_price(cloud_top)}) 돌파 시 상승, 하단({fmt_price(cloud_bot)}) 이탈 시 하락 신호로 해석합니다.")
-            except Exception:
-                pass
+        if use_ichimoku and 'ISA_9' in df.columns and 'ISB_26' in df.columns:
+            isa_v, isb_v = latest['ISA_9'], latest['ISB_26']
+            if pd.notna(isa_v) and pd.notna(isb_v):
+                cloud_top, cloud_bot = max(float(isa_v), float(isb_v)), min(float(isa_v), float(isb_v))
+                if current_price > cloud_top:
+                    explanations.append(f"☁️ **일목균형표 (구름대 상단 {fmt_price(cloud_top)}):** 주가가 구름대 **위**에 안착한 강세 구간입니다. 구름대가 주가를 받쳐주는 든든한 방석(지지선) 역할을 합니다.")
+                elif current_price < cloud_bot:
+                    explanations.append(f"☁️ **일목균형표 (구름대 하단 {fmt_price(cloud_bot)}):** 주가가 구름대 **아래**에 있는 약세 구간입니다. 구름대가 매물벽(천장) 역할을 하므로 돌파 전까지는 신중해야 합니다.")
+                else:
+                    explanations.append(f"☁️ **일목균형표 (구름대 내부):** 주가가 구름대 **안**에서 방향을 탐색 중입니다. 상단({fmt_price(cloud_top)}) 돌파 시 상승, 하단({fmt_price(cloud_bot)}) 이탈 시 하락 신호로 해석합니다.")
 
         if use_bb and 'BB_Upper' in df.columns and pd.notna(latest['BB_Upper']):
             bb_u, bb_l = float(latest['BB_Upper']), float(latest['BB_Lower'])
@@ -910,7 +930,6 @@ if app_mode == "📊 실시간 분석 모드":
             st.error(f"🔴 **빨간불: 지금은 추격 매수 주의**\n\n먹을 폭 대비 잃을 위험이 크거나 추세가 약합니다.")
             signal_status = "빨간불 (매매 부적합)"
 
-        # 오른쪽 하단 3개 탭 (통계 / AI 거부권 / 반자동 주문)
         r_tab1, r_tab2, r_tab3 = st.tabs(["📊 통계·팁", "🤖 AI 거부권", "🛒 반자동 주문"])
 
         with r_tab1:
@@ -1108,7 +1127,7 @@ if app_mode == "📊 실시간 분석 모드":
                     st.dataframe(pd.DataFrame(port["history"][::-1]), use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# [화면 E] 오늘의 스윙 포착 스캐너 (버그 수정 + 스캔 진단 + 상위 10개 미리보기)
+# [화면 E] 오늘의 스윙 포착 스캐너
 # ------------------------------------------
 elif app_mode == "🎯 오늘의 스윙 포착 스캐너":
     st.subheader("🎯 오늘의 초록불 스윙 포착 스캐너 (토큰 0원 · 고속 스캔)")
@@ -1283,12 +1302,9 @@ elif app_mode == "📚 주식 초보 보조지표 공부방":
             fig_study.add_trace(go.Scatter(x=df.index, y=df['BB_Lower'], mode='lines', line=dict(color='blue', dash='dot'), name='하단(지지)'), row=1, col=1)
             fig_study.add_trace(go.Scatter(x=df.index, y=df['BB_Middle'], mode='lines', line=dict(color='gray'), name='중심선'), row=1, col=1)
         elif target_indicator == "일목균형표 (구름대 - 프로 지표)":
-            try:
-                isa_col = [c for c in df.columns if c.startswith('ISA_')][0]
-                isb_col = [c for c in df.columns if c.startswith('ISB_')][0]
-                fig_study.add_trace(go.Scatter(x=df.index, y=df[isa_col], mode='lines', line=dict(width=0), showlegend=False), row=1, col=1)
-                fig_study.add_trace(go.Scatter(x=df.index, y=df[isb_col], mode='lines', fill='tonexty', fillcolor='rgba(0,200,0,0.15)', line=dict(width=0), name='구름대'), row=1, col=1)
-            except: pass
+            if 'ISA_9' in df.columns and 'ISB_26' in df.columns:
+                fig_study.add_trace(go.Scatter(x=df.index, y=df['ISA_9'], mode='lines', line=dict(width=0), showlegend=False), row=1, col=1)
+                fig_study.add_trace(go.Scatter(x=df.index, y=df['ISB_26'], mode='lines', fill='tonexty', fillcolor='rgba(0,200,0,0.15)', line=dict(width=0), name='구름대'), row=1, col=1)
         elif target_indicator == "RSI (과열/침체)":
             fig_study.add_trace(go.Scatter(x=df.index, y=df['RSI_14'], mode='lines', line=dict(color='purple'), name='RSI'), row=2, col=1)
             fig_study.add_hline(y=70, line_dash="dash", line_color="red", row=2, col=1)
@@ -1431,7 +1447,8 @@ elif app_mode == "💰 모의투자 트레이딩룸":
                     llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
                     brief = (PromptTemplate.from_template("현재 주가, 매크로 시장 상태, 목표가, 손절가, 최신 뉴스를 바탕으로 모의 매수/매도 관점을 3줄 요약. 데이터: {data}") | llm).invoke({"data": market_data}).content
                     st.info(brief)
-                except: st.error("AI 오류")
+                except Exception:
+                    st.error("AI 오류")
 
         st.markdown("### 🛒 모의 주문 패널")
         order_qty = st.number_input("주문 수량 (주)", min_value=1, value=1, step=1)
@@ -1480,5 +1497,5 @@ if user_q:
             qa_prompt = PromptTemplate.from_template("투자 비서입니다. 사용자 질문: '{question}'\n팩트 데이터: {data}")
             answer = (qa_prompt | llm).invoke({"question": user_q, "data": current_context}).content
             st.chat_message("assistant").write(answer)
-        except:
+        except Exception:
             st.error("오류 발생.")
