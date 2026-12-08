@@ -17,12 +17,6 @@ from langchain_core.prompts import PromptTemplate
 import pandas as pd
 
 try:
-    from pykrx import stock as krx_stock
-    PYKRX_AVAILABLE = True
-except Exception:
-    PYKRX_AVAILABLE = False
-
-try:
     import OpenDartReader
     DART_AVAILABLE = True
 except Exception:
@@ -40,7 +34,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.0]")
+st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.1]")
 
 if 'portfolio' not in st.session_state:
     st.session_state.portfolio = {
@@ -56,7 +50,7 @@ def get_secret_key(key_name):
             val = st.secrets.get(key_name, "")
         except Exception:
             val = ""
-    return val
+    return str(val).strip()
 
 # ==========================================
 # 0-1. 순수 Pandas 보조지표 & VCP(변동성 수축) 채점 엔진
@@ -67,7 +61,7 @@ def calculate_vcp_score(df_in):
     1. 고점 근접 (25점): 60일 최고가 대비 현재가 위치
     2. 상승 추세 (25점): 60일 수익률 및 20일선 상회 여부
     3. 변동폭 수축 (25점): 최근 10일 일중 변동폭이 앞선 20일 대비 줄어들었는지
-    4. 거래량 감소 (25점): 최근 10일 평균 거래량이 앞선 20일 대비 감소했는지 (매물 소화)
+    4. 거래량 감소 (25점): 최근 10일 평균 거래량이 앞선 20일 대비 감소했는지
     """
     try:
         if df_in is None or len(df_in) < 35:
@@ -81,9 +75,8 @@ def calculate_vcp_score(df_in):
 
         cp = float(close.iloc[-1])
         high_60 = float(high.max())
-        low_60 = float(low.min())
 
-        # 1. 고점 근접 (25점) - 60일 고점의 95% 이상이면 만점
+        # 1. 고점 근접 (25점)
         prox_ratio = (cp / high_60) if high_60 > 0 else 0
         if prox_ratio >= 0.96:
             s_high = 25.0
@@ -92,7 +85,7 @@ def calculate_vcp_score(df_in):
         else:
             s_high = 0.0
 
-        # 2. 상승 추세 (25점) - 60일 전(또는 시작점) 대비 상승률 + 20일선 상회
+        # 2. 상승 추세 (25점)
         base_p = float(close.iloc[0])
         ret_60 = ((cp - base_p) / base_p) * 100 if base_p > 0 else 0
         ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
@@ -105,7 +98,7 @@ def calculate_vcp_score(df_in):
             s_trend += 7.0
         s_trend = min(25.0, s_trend)
 
-        # 3. 변동폭 수축 (25점) - 최근 10봉 평균 일중 변동률 vs 직전 20봉
+        # 3. 변동폭 수축 (25점)
         daily_range = ((high - low) / close.replace(0, 1e-9)) * 100
         prev_range = float(daily_range.iloc[-30:-10].mean()) if len(daily_range) >= 30 else float(daily_range.mean())
         curr_range = float(daily_range.iloc[-10:].mean())
@@ -115,7 +108,7 @@ def calculate_vcp_score(df_in):
         else:
             s_cont = 5.0
 
-        # 4. 거래량 감소 (25점) - 최근 10봉 평균 거래량 vs 직전 20봉
+        # 4. 거래량 감소 (25점)
         prev_vol = float(vol.iloc[-30:-10].mean()) if len(vol) >= 30 else float(vol.mean())
         curr_vol = float(vol.iloc[-10:].mean())
         if prev_vol > 0 and curr_vol < prev_vol:
@@ -182,7 +175,7 @@ def add_technical_indicators(df_in):
     return d
 
 # ==========================================
-# 0-2. [2단계] 한국장 외국인·기관 수급 & DART 공시 수집 엔진
+# 0-2. 한국장 외국인·기관 수급 (해외서버 우회) & DART 공시 수집 엔진
 # ==========================================
 def calc_consecutive_days(series_vals):
     if len(series_vals) == 0:
@@ -199,50 +192,63 @@ def calc_consecutive_days(series_vals):
             break
     return f"{streak}일 연속 {'순매수' if is_buy else '순매도'}"
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=1800)
 def fetch_krx_investor_flow(yf_symbol):
-    """한국 종목(.KS/.KQ)의 최근 10거래일 외국인·기관 연속 수급 및 순매수 강도 분석"""
+    """한국 종목(.KS/.KQ)의 최근 10거래일 외국인·기관 연속 수급 및 순매수 강도 (해외 서버 차단 우회 버전)"""
     if not yf_symbol.endswith(('.KS', '.KQ')):
         return {"is_kr": False, "summary": "미국 주식 (KRX 수급 해당 없음)", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
     
     clean_code = yf_symbol.split('.')[0]
-    if not PYKRX_AVAILABLE:
-        return {"is_kr": True, "summary": "pykrx 미설치로 수급 조회 생략", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
-
     try:
-        end_dt = datetime.now().strftime("%Y%m%d")
-        start_dt = (datetime.now() - timedelta(days=25)).strftime("%Y%m%d")
-        inv_df = krx_stock.get_market_trading_value_by_date(start_dt, end_dt, clean_code)
-        ohlcv_df = krx_stock.get_market_ohlcv_by_date(start_dt, end_dt, clean_code)
+        url = f"https://finance.naver.com/item/frgn.naver?code={clean_code}"
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        resp = requests.get(url, headers=headers, timeout=6)
+        resp.encoding = 'euc-kr'
+        
+        tables = pd.read_html(resp.text)
+        target_df = None
+        for t in tables:
+            cols_str = " ".join([str(c) for c in t.columns])
+            if "기관" in cols_str and "외국인" in cols_str and "순매매량" in cols_str:
+                target_df = t
+                break
+        
+        if target_df is None or target_df.empty:
+            return {"is_kr": True, "summary": "수급 표 파싱 지연", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
 
-        if inv_df is None or inv_df.empty or len(inv_df) < 3:
-            return {"is_kr": True, "summary": "KRX 수급 데이터 일시 지연", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+        target_df.columns = ["_".join([str(x) for x in col if str(x) != "nan"]) for col in target_df.columns]
+        target_df = target_df.dropna(how="all")
 
-        recent_inv = inv_df.tail(10)
-        f_col = [c for c in recent_inv.columns if '외국인' in c][0]
-        i_col = [c for c in recent_inv.columns if '기관' in c][0]
+        date_col = [c for c in target_df.columns if "날짜" in c][0]
+        inst_col = [c for c in target_df.columns if "기관" in c and "순매매" in c][0]
+        for_col = [c for c in target_df.columns if "외국인" in c and "순매매" in c][0]
+        vol_col = [c for c in target_df.columns if "거래량" in c][0]
 
-        f_vals = recent_inv[f_col].tolist()
-        i_vals = recent_inv[i_col].tolist()
+        clean_df = target_df[target_df[date_col].astype(str).str.contains(r"\d{4}\.\d{2}\.\d{2}", na=False)].head(10).copy()
+        if len(clean_df) < 3:
+            return {"is_kr": True, "summary": "수급 데이터 부족", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+
+        clean_df = clean_df.iloc[::-1]
+
+        def to_num(s):
+            return pd.to_numeric(s.astype(str).str.replace(",", "").str.replace("+", ""), errors="coerce").fillna(0)
+
+        f_vals = to_num(clean_df[for_col]).tolist()
+        i_vals = to_num(clean_df[inst_col]).tolist()
+        v_vals = to_num(clean_df[vol_col]).tolist()
 
         f_streak = calc_consecutive_days(f_vals)
         i_streak = calc_consecutive_days(i_vals)
-
-        # 최근 5일 중 외국인·기관 동반 순매수 일수
         co_buy_days = sum(1 for f, i in zip(f_vals[-5:], i_vals[-5:]) if f > 0 and i > 0)
 
-        # 최근 5일 거래대금 대비 (외국인+기관) 순매수 강도(%)
-        net_5d = sum(f_vals[-5:]) + sum(i_vals[-5:])
-        if ohlcv_df is not None and not ohlcv_df.empty and '거래대금' in ohlcv_df.columns:
-            tot_val_5d = float(ohlcv_df['거래대금'].tail(5).sum())
-        else:
-            tot_val_5d = 0.0
-        intensity = round((net_5d / tot_val_5d) * 100, 2) if tot_val_5d > 0 else 0.0
+        net_vol_5d = sum(f_vals[-5:]) + sum(i_vals[-5:])
+        tot_vol_5d = sum(v_vals[-5:])
+        intensity = round((net_vol_5d / tot_vol_5d) * 100, 2) if tot_vol_5d > 0 else 0.0
 
         summary = (
             f"외국인 {f_streak}, 기관 {i_streak} · "
             f"최근 5일 동반 순매수 {co_buy_days}일 · "
-            f"거래대금 대비 순매수 강도 {intensity:+.2f}%"
+            f"거래량 대비 순매수 강도 {intensity:+.2f}%"
         )
         return {
             "is_kr": True,
@@ -252,18 +258,20 @@ def fetch_krx_investor_flow(yf_symbol):
             "co_buy_days": co_buy_days,
             "intensity": intensity
         }
-    except Exception:
-        return {"is_kr": True, "summary": "KRX 수급 조회 지연 (해외 서버 일시 제한 가능)", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+    except Exception as e:
+        return {"is_kr": True, "summary": f"수급 조회 일시 지연 ({type(e).__name__})", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=1800)
 def fetch_dart_disclosures(yf_symbol):
     """DART API를 통한 최근 7일 공시 조회 및 호재/악재 분류"""
     if not yf_symbol.endswith(('.KS', '.KQ')):
         return {"is_kr": False, "summary": "미국 주식 (DART 해당 없음)", "count": 0, "items": []}
 
     dart_key = get_secret_key("DART_API_KEY")
-    if not DART_AVAILABLE or not dart_key:
-        return {"is_kr": True, "summary": "DART API 키 미설정 (Secrets 확인 필요)", "count": 0, "items": []}
+    if not DART_AVAILABLE:
+        return {"is_kr": True, "summary": "OpenDartReader 미설치 (requirements 확인)", "count": 0, "items": []}
+    if not dart_key:
+        return {"is_kr": True, "summary": "DART_API_KEY 미인식 (Secrets 저장 후 Reboot app 필요)", "count": 0, "items": []}
 
     clean_code = yf_symbol.split('.')[0]
     try:
@@ -299,8 +307,8 @@ def fetch_dart_disclosures(yf_symbol):
             "bad_count": bad_cnt,
             "items": titles
         }
-    except Exception:
-        return {"is_kr": True, "summary": "DART 공시 조회 일시 지연", "count": 0, "items": []}
+    except Exception as e:
+        return {"is_kr": True, "summary": f"DART 공시 조회 지연 ({type(e).__name__})", "count": 0, "items": []}
 
 # ==========================================
 # 1. 히스토리(스냅샷) 저장 및 불러오기
@@ -369,7 +377,7 @@ def fetch_detailed_news(query, max_items=12):
         return []
 
 # ==========================================
-# 2-1. [1단계] 매크로 시장 온도계 (ON/OFF 스위치) 엔진
+# 2-1. 매크로 시장 온도계 (ON/OFF 스위치) 엔진
 # ==========================================
 @st.cache_data(ttl=600)
 def load_macro_dashboard():
@@ -975,7 +983,7 @@ if app_mode == "📊 실시간 분석 모드":
 
     st.caption(f"🌡️ **시장 온도계:** {macro_data['desc']}")
 
-    # --- [2단계] 한국장 수급 · DART 공시 · VCP 요약 바 ---
+    # --- 한국장 수급 · DART 공시 · VCP 요약 바 ---
     if user_input_ticker.endswith(('.KS', '.KQ')):
         k_c1, k_c2, k_c3 = st.columns([1.4, 1.3, 1])
         k_c1.info(f"🏦 **수급:** {krx_flow['summary']}")
@@ -1291,14 +1299,13 @@ if app_mode == "📊 실시간 분석 모드":
             port = st.session_state.portfolio
             cur_hold = port["holdings"].get(display_name, {"qty": 0, "avg_price": 0, "tp": 0, "sl": 0, "mode": "-"})
 
-            # 총 자산 계산 (현금 + 보유 주식 평가액)
             total_stock_val = sum(
                 h["qty"] * (current_price if k == display_name else h["avg_price"])
                 for k, h in port["holdings"].items() if h.get("qty", 0) > 0
             )
             total_equity = port["cash"] + total_stock_val
-            min_cash_reserve = total_equity * 0.20          # 현금 20% 의무 유지선
-            max_single_stock_cap = total_equity * 0.20      # 단일 종목 최대 20% 상한
+            min_cash_reserve = total_equity * 0.20
+            max_single_stock_cap = total_equity * 0.20
             cur_stock_val = cur_hold["qty"] * current_price
 
             avail_for_cash_rule = max(0.0, port["cash"] - min_cash_reserve)
