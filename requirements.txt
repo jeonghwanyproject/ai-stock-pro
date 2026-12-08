@@ -2,6 +2,8 @@ streamlit
 yfinance
 pandas
 finance-datareader
+pykrx
+opendartreader
 plotly
 requests
 beautifulsoup4

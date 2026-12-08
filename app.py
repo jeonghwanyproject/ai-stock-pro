@@ -8,13 +8,25 @@ import os
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import PromptTemplate
 import pandas as pd
+
+try:
+    from pykrx import stock as krx_stock
+    PYKRX_AVAILABLE = True
+except Exception:
+    PYKRX_AVAILABLE = False
+
+try:
+    import OpenDartReader
+    DART_AVAILABLE = True
+except Exception:
+    DART_AVAILABLE = False
 
 # ==========================================
 # 0. 초기 설정 및 API 키 로드
@@ -24,11 +36,11 @@ st.set_page_config(layout="wide", page_title="AI 리서치 워크스테이션 (P
 
 st.markdown("""
     <style>
-        .block-container { padding-top: 1.3rem; padding-bottom: 1rem; }
+        .block-container { padding-top: 2.4rem; padding-bottom: 1rem; }
     </style>
 """, unsafe_allow_html=True)
 
-st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO]")
+st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.0]")
 
 if 'portfolio' not in st.session_state:
     st.session_state.portfolio = {
@@ -37,9 +49,99 @@ if 'portfolio' not in st.session_state:
         "history": []
     }
 
+def get_secret_key(key_name):
+    val = os.getenv(key_name)
+    if not val:
+        try:
+            val = st.secrets.get(key_name, "")
+        except Exception:
+            val = ""
+    return val
+
 # ==========================================
-# 0-1. 순수 Pandas 보조지표 계산기 (pandas-ta 불필요 · 충돌 0%)
+# 0-1. 순수 Pandas 보조지표 & VCP(변동성 수축) 채점 엔진
 # ==========================================
+def calculate_vcp_score(df_in):
+    """
+    VCP (Volatility Contraction Pattern) 100점 만점 채점기
+    1. 고점 근접 (25점): 60일 최고가 대비 현재가 위치
+    2. 상승 추세 (25점): 60일 수익률 및 20일선 상회 여부
+    3. 변동폭 수축 (25점): 최근 10일 일중 변동폭이 앞선 20일 대비 줄어들었는지
+    4. 거래량 감소 (25점): 최근 10일 평균 거래량이 앞선 20일 대비 감소했는지 (매물 소화)
+    """
+    try:
+        if df_in is None or len(df_in) < 35:
+            return {"total": 0, "high_prox": 0, "trend": 0, "contraction": 0, "vol_dry": 0, "detail": "데이터 부족"}
+        
+        d = df_in.tail(60).copy()
+        close = d['Close'].astype(float)
+        high = d['High'].astype(float)
+        low = d['Low'].astype(float)
+        vol = d['Volume'].astype(float) if 'Volume' in d.columns else pd.Series(1.0, index=d.index)
+
+        cp = float(close.iloc[-1])
+        high_60 = float(high.max())
+        low_60 = float(low.min())
+
+        # 1. 고점 근접 (25점) - 60일 고점의 95% 이상이면 만점
+        prox_ratio = (cp / high_60) if high_60 > 0 else 0
+        if prox_ratio >= 0.96:
+            s_high = 25.0
+        elif prox_ratio >= 0.85:
+            s_high = round(((prox_ratio - 0.85) / 0.11) * 25.0, 1)
+        else:
+            s_high = 0.0
+
+        # 2. 상승 추세 (25점) - 60일 전(또는 시작점) 대비 상승률 + 20일선 상회
+        base_p = float(close.iloc[0])
+        ret_60 = ((cp - base_p) / base_p) * 100 if base_p > 0 else 0
+        ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+        s_trend = 0.0
+        if ret_60 >= 15:
+            s_trend += 18.0
+        elif ret_60 > 0:
+            s_trend += round((ret_60 / 15.0) * 18.0, 1)
+        if cp > ema20:
+            s_trend += 7.0
+        s_trend = min(25.0, s_trend)
+
+        # 3. 변동폭 수축 (25점) - 최근 10봉 평균 일중 변동률 vs 직전 20봉
+        daily_range = ((high - low) / close.replace(0, 1e-9)) * 100
+        prev_range = float(daily_range.iloc[-30:-10].mean()) if len(daily_range) >= 30 else float(daily_range.mean())
+        curr_range = float(daily_range.iloc[-10:].mean())
+        if prev_range > 0 and curr_range < prev_range:
+            shrink_ratio = curr_range / prev_range
+            s_cont = round(min(25.0, max(5.0, (1.0 - shrink_ratio) * 50.0)), 1)
+        else:
+            s_cont = 5.0
+
+        # 4. 거래량 감소 (25점) - 최근 10봉 평균 거래량 vs 직전 20봉
+        prev_vol = float(vol.iloc[-30:-10].mean()) if len(vol) >= 30 else float(vol.mean())
+        curr_vol = float(vol.iloc[-10:].mean())
+        if prev_vol > 0 and curr_vol < prev_vol:
+            vol_ratio = curr_vol / prev_vol
+            s_vol = round(min(25.0, max(5.0, (1.0 - vol_ratio) * 45.0)), 1)
+        else:
+            s_vol = 5.0
+
+        total = round(s_high + s_trend + s_cont + s_vol, 1)
+        detail = (
+            f"고점근접 {s_high}/25 (고점대비 {prox_ratio*100:.1f}%) · "
+            f"상승추세 {s_trend}/25 (60일 {ret_60:+.1f}%) · "
+            f"변동수축 {s_cont}/25 ({prev_range:.1f}%→{curr_range:.1f}%) · "
+            f"거래량감소 {s_vol}/25 (×{curr_vol/prev_vol if prev_vol>0 else 1:.2f})"
+        )
+        return {
+            "total": total,
+            "high_prox": s_high,
+            "trend": s_trend,
+            "contraction": s_cont,
+            "vol_dry": s_vol,
+            "detail": detail
+        }
+    except Exception:
+        return {"total": 0, "high_prox": 0, "trend": 0, "contraction": 0, "vol_dry": 0, "detail": "계산 오류"}
+
 def add_technical_indicators(df_in):
     d = df_in.copy()
     close = d['Close'].astype(float)
@@ -47,37 +149,30 @@ def add_technical_indicators(df_in):
     low = d['Low'].astype(float)
     vol = d['Volume'].astype(float) if 'Volume' in d.columns else pd.Series(0.0, index=d.index)
 
-    # EMA 20
     d['EMA_20'] = close.ewm(span=20, adjust=False).mean()
 
-    # MACD (12, 26, 9)
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
     d['MACD_12_26_9'] = ema12 - ema26
     d['MACDs_12_26_9'] = d['MACD_12_26_9'].ewm(span=9, adjust=False).mean()
 
-    # RSI (14)
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(window=14).mean()
     loss = (-delta.clip(upper=0)).rolling(window=14).mean()
     d['RSI_14'] = 100 - (100 / (1 + (gain / loss.replace(0, 1e-9))))
 
-    # OBV
     direction = close.diff().apply(lambda x: 1.0 if x > 0 else (-1.0 if x < 0 else 0.0))
     d['OBV'] = (direction * vol).cumsum()
 
-    # ATR (14)
     prev_close = close.shift(1)
     tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
     d['ATRr_14'] = tr.rolling(window=14).mean()
 
-    # 일목균형표 구름대 (선행스팬 A, B)
     tenkan = (high.rolling(window=9).max() + low.rolling(window=9).min()) / 2
     kijun = (high.rolling(window=26).max() + low.rolling(window=26).min()) / 2
     d['ISA_9'] = ((tenkan + kijun) / 2).shift(26)
     d['ISB_26'] = ((high.rolling(window=52).max() + low.rolling(window=52).min()) / 2).shift(26)
 
-    # VWAP & 볼린저 밴드
     d['VWAP'] = (close * vol).cumsum() / vol.cumsum().replace(0, 1e-9) if 'Volume' in d.columns else 0
     d['BB_Middle'] = close.rolling(window=20).mean()
     d['BB_Std'] = close.rolling(window=20).std()
@@ -85,6 +180,127 @@ def add_technical_indicators(df_in):
     d['BB_Lower'] = d['BB_Middle'] - (2 * d['BB_Std'])
 
     return d
+
+# ==========================================
+# 0-2. [2단계] 한국장 외국인·기관 수급 & DART 공시 수집 엔진
+# ==========================================
+def calc_consecutive_days(series_vals):
+    if len(series_vals) == 0:
+        return "데이터 없음"
+    last_val = series_vals[-1]
+    if last_val == 0:
+        return "보합(0)"
+    is_buy = last_val > 0
+    streak = 0
+    for v in reversed(series_vals):
+        if (is_buy and v > 0) or (not is_buy and v < 0):
+            streak += 1
+        else:
+            break
+    return f"{streak}일 연속 {'순매수' if is_buy else '순매도'}"
+
+@st.cache_data(ttl=3600)
+def fetch_krx_investor_flow(yf_symbol):
+    """한국 종목(.KS/.KQ)의 최근 10거래일 외국인·기관 연속 수급 및 순매수 강도 분석"""
+    if not yf_symbol.endswith(('.KS', '.KQ')):
+        return {"is_kr": False, "summary": "미국 주식 (KRX 수급 해당 없음)", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+    
+    clean_code = yf_symbol.split('.')[0]
+    if not PYKRX_AVAILABLE:
+        return {"is_kr": True, "summary": "pykrx 미설치로 수급 조회 생략", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+
+    try:
+        end_dt = datetime.now().strftime("%Y%m%d")
+        start_dt = (datetime.now() - timedelta(days=25)).strftime("%Y%m%d")
+        inv_df = krx_stock.get_market_trading_value_by_date(start_dt, end_dt, clean_code)
+        ohlcv_df = krx_stock.get_market_ohlcv_by_date(start_dt, end_dt, clean_code)
+
+        if inv_df is None or inv_df.empty or len(inv_df) < 3:
+            return {"is_kr": True, "summary": "KRX 수급 데이터 일시 지연", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+
+        recent_inv = inv_df.tail(10)
+        f_col = [c for c in recent_inv.columns if '외국인' in c][0]
+        i_col = [c for c in recent_inv.columns if '기관' in c][0]
+
+        f_vals = recent_inv[f_col].tolist()
+        i_vals = recent_inv[i_col].tolist()
+
+        f_streak = calc_consecutive_days(f_vals)
+        i_streak = calc_consecutive_days(i_vals)
+
+        # 최근 5일 중 외국인·기관 동반 순매수 일수
+        co_buy_days = sum(1 for f, i in zip(f_vals[-5:], i_vals[-5:]) if f > 0 and i > 0)
+
+        # 최근 5일 거래대금 대비 (외국인+기관) 순매수 강도(%)
+        net_5d = sum(f_vals[-5:]) + sum(i_vals[-5:])
+        if ohlcv_df is not None and not ohlcv_df.empty and '거래대금' in ohlcv_df.columns:
+            tot_val_5d = float(ohlcv_df['거래대금'].tail(5).sum())
+        else:
+            tot_val_5d = 0.0
+        intensity = round((net_5d / tot_val_5d) * 100, 2) if tot_val_5d > 0 else 0.0
+
+        summary = (
+            f"외국인 {f_streak}, 기관 {i_streak} · "
+            f"최근 5일 동반 순매수 {co_buy_days}일 · "
+            f"거래대금 대비 순매수 강도 {intensity:+.2f}%"
+        )
+        return {
+            "is_kr": True,
+            "summary": summary,
+            "foreign_streak": f_streak,
+            "inst_streak": i_streak,
+            "co_buy_days": co_buy_days,
+            "intensity": intensity
+        }
+    except Exception:
+        return {"is_kr": True, "summary": "KRX 수급 조회 지연 (해외 서버 일시 제한 가능)", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+
+@st.cache_data(ttl=3600)
+def fetch_dart_disclosures(yf_symbol):
+    """DART API를 통한 최근 7일 공시 조회 및 호재/악재 분류"""
+    if not yf_symbol.endswith(('.KS', '.KQ')):
+        return {"is_kr": False, "summary": "미국 주식 (DART 해당 없음)", "count": 0, "items": []}
+
+    dart_key = get_secret_key("DART_API_KEY")
+    if not DART_AVAILABLE or not dart_key:
+        return {"is_kr": True, "summary": "DART API 키 미설정 (Secrets 확인 필요)", "count": 0, "items": []}
+
+    clean_code = yf_symbol.split('.')[0]
+    try:
+        dart = OpenDartReader(dart_key)
+        start_str = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+        disc_df = dart.list(clean_code, start=start_str)
+
+        if disc_df is None or disc_df.empty:
+            return {"is_kr": True, "summary": "최근 7일 공시 0건 (특이사항 없음)", "count": 0, "items": []}
+
+        good_kw = ["단일판매", "공급계약", "자기주식취득", "무상증자", "영업(잠정)실적", "배당"]
+        bad_kw = ["유상증자", "전환사채", "신주인수권부사채", "불성실공시", "횡령", "배임", "감자", "영업정지"]
+
+        good_cnt, bad_cnt, neu_cnt = 0, 0, 0
+        titles = []
+        for _, row in disc_df.head(5).iterrows():
+            r_nm = str(row.get('report_nm', ''))
+            r_dt = str(row.get('rcept_dt', ''))
+            titles.append(f"[{r_dt}] {r_nm}")
+            if any(k in r_nm for k in bad_kw):
+                bad_cnt += 1
+            elif any(k in r_nm for k in good_kw):
+                good_cnt += 1
+            else:
+                neu_cnt += 1
+
+        tot = len(disc_df)
+        summary = f"최근 7일 공시 {tot}건 (호재성 {good_cnt} · 악재성 {bad_cnt} · 일반/지분 {neu_cnt})"
+        return {
+            "is_kr": True,
+            "summary": summary,
+            "count": tot,
+            "bad_count": bad_cnt,
+            "items": titles
+        }
+    except Exception:
+        return {"is_kr": True, "summary": "DART 공시 조회 일시 지연", "count": 0, "items": []}
 
 # ==========================================
 # 1. 히스토리(스냅샷) 저장 및 불러오기
@@ -107,7 +323,7 @@ def save_history(record_key, data):
         json.dump(history, f, ensure_ascii=False, indent=4)
 
 # ==========================================
-# 2. 실시간 구글 뉴스 RSS 수집 엔진 (AI용 + 뉴스 검색실용)
+# 2. 실시간 구글 뉴스 RSS 수집 엔진
 # ==========================================
 def fetch_realtime_news(query):
     try:
@@ -153,7 +369,7 @@ def fetch_detailed_news(query, max_items=12):
         return []
 
 # ==========================================
-# 2-1. [1단계] 매크로 시장 온도계 (ON/OFF 스위치) 엔진 (토큰 0원)
+# 2-1. [1단계] 매크로 시장 온도계 (ON/OFF 스위치) 엔진
 # ==========================================
 @st.cache_data(ttl=600)
 def load_macro_dashboard():
@@ -225,7 +441,7 @@ def load_macro_dashboard():
     if score >= 1:
         switch_state = "ON"
         switch_badge = "🟢 시장 ON (정상 매매)"
-        switch_desc = "주요 지수 추세와 환율·금리가 안정적입니다. 초록불 종목 정상 진입이 유리합니다."
+        switch_desc = "주요 지수 추세와 환율·금리가 안정적입니다. VCP·초록불 종목 정상 진입이 유리합니다."
     elif score >= -1:
         switch_state = "CAUTION"
         switch_badge = "🟡 시장 주의 (소액 분할)"
@@ -305,7 +521,7 @@ popular_stocks = get_all_stocks()
 # ==========================================
 MENU_LIST = [
     "📊 실시간 분석 모드", 
-    "🎯 오늘의 스윙 포착 스캐너",
+    "🎯 오늘의 스윙·VCP 포착 스캐너",
     "📰 종목 뉴스 검색실",
     "🗓️ 과거 시나리오 복기 및 비교", 
     "💰 모의투자 트레이딩룸",
@@ -456,7 +672,7 @@ def get_historical_hit_rate(symbol):
     except Exception:
         return None
 
-# --- [공통 엔진] 에러 없는 순수 Pandas 기반 초록불/손익비 계산기 ---
+# --- [공통 엔진] 초록불 + VCP 통합 계산기 ---
 def evaluate_trade_signal(df_in, target_rr=1.5):
     if df_in is None or df_in.empty:
         return None
@@ -540,9 +756,11 @@ def evaluate_trade_signal(df_in, target_rr=1.5):
     elif vol_rat < 60: q_score -= 5
     q_score = max(5, min(95, q_score))
 
-    if rr >= target_rr and q_score >= 55:
+    vcp_res = calculate_vcp_score(d)
+
+    if rr >= target_rr and (q_score >= 55 or vcp_res["total"] >= 60):
         sig = "🟢 초록불"
-    elif rr >= target_rr * 0.75 and q_score >= 45:
+    elif rr >= target_rr * 0.75 and (q_score >= 45 or vcp_res["total"] >= 50):
         sig = "🟡 노란불"
     else:
         sig = "🔴 빨간불"
@@ -550,12 +768,16 @@ def evaluate_trade_signal(df_in, target_rr=1.5):
     return {
         "price": cp, "take_profit": tp, "stop_loss": sl,
         "reward_pct": rw_pct, "risk_pct": r_pct, "rr": rr,
-        "quant_score": q_score, "vol_ratio": vol_rat, "rsi": round(rsi_v, 1),
+        "quant_score": q_score, "vcp_score": vcp_res["total"],
+        "vol_ratio": vol_rat, "rsi": round(rsi_v, 1),
         "signal": sig
     }
 
 macro_data = load_macro_dashboard()
 df, news_list, financial_data = load_stable_data(user_input_ticker, period_str, interval_str, display_name.split()[0])
+vcp_data = calculate_vcp_score(df)
+krx_flow = fetch_krx_investor_flow(user_input_ticker)
+dart_info = fetch_dart_disclosures(user_input_ticker)
 
 if df is None or df.empty:
     st.warning(f"⚠️ '{display_name}' 데이터를 불러올 수 없습니다. 시장이 닫혀있거나 종목 코드를 확인하세요.")
@@ -565,7 +787,7 @@ latest = df.iloc[-1]
 current_price = round(float(latest['Close']), 2)
 fmt_price = lambda p: f"{int(round(p)):,}원" if currency_symbol == "원" else f"${p:,.2f}"
 
-# --- [3단계] 반자동 주문 자동 청산(익절/손절) 감시 트리거 ---
+# --- 반자동 주문 자동 청산(익절/손절) 감시 트리거 ---
 auto_exit_msg = None
 port_ref = st.session_state.portfolio
 if display_name in port_ref["holdings"]:
@@ -603,7 +825,7 @@ if display_name in port_ref["holdings"]:
             auto_exit_msg = ("error", f"✂️ **[자동 손절 체결]** {display_name} 주가가 예약 손절선({fmt_price(sl_set)})을 이탈해 계좌 보호를 위해 전량 자동 매도되었습니다! (손익: {pnl:+,.0f} {currency_symbol})")
 
 # ==========================================
-# 5-1. 차트 기반 진입/손절/목표가 및 퀀트 점수 영수증 자동 계산
+# 5-1. 차트 기반 진입/손절/목표가 및 퀀트/VCP 점수 산출
 # ==========================================
 rsi_val = float(latest.get('RSI_14', 50)) if pd.notna(latest.get('RSI_14')) else 50.0
 macd_val = float(latest.get('MACD_12_26_9', 0)) if pd.notna(latest.get('MACD_12_26_9')) else 0.0
@@ -684,6 +906,13 @@ elif vol_ratio_now < 60:
 quant_score = max(5, min(95, quant_score))
 hist_stats = get_historical_hit_rate(user_input_ticker)
 
+market_rules_note = (
+    "한국장 거래 규칙 적용: 상·하한가 ±30%, 정적/동적 VI(변동성 완화장치) 발동 주의, "
+    "매도 시 증권거래세 및 수수료(약 0.20~0.23%) 왕복 비용 차감 필수"
+    if user_input_ticker.endswith(('.KS', '.KQ'))
+    else "미국장 거래 규칙 적용: 가격 제한폭 없음, 프리/애프터마켓 변동성 및 환전 수수료 고려"
+)
+
 market_data = {
     "종목명": display_name, 
     "현재가(기준진입가)": fmt_price(current_price),
@@ -696,7 +925,11 @@ market_data = {
     "차트기반_기본손절선": f"{fmt_price(stop_loss)} (-{risk_pct}%)",
     "공격형_칼손절선": f"{fmt_price(tight_stop)} (-{tight_risk_pct}%)",
     "수익대비_손실배수": f"수익이 손실의 {actual_rr}배",
-    "코드산출_퀀트점수": f"{quant_score}점 / 100점",
+    "코드산출_추세점수": f"{quant_score}점 / 100점",
+    "VCP_변동성수축점수": f"{vcp_data['total']}점 / 100점 (기준 60점 이상 합격) — {vcp_data['detail']}",
+    "한국장_외국인기관_수급": krx_flow["summary"],
+    "DART_최근7일_공시": f"{dart_info['summary']} | 목록: {', '.join(dart_info['items']) if dart_info['items'] else '없음'}",
+    "시장_거래규칙_및_세금": market_rules_note,
     "과거1년_유사패턴_실제승률": f"{hist_stats['win_rate']}% (평균 {hist_stats['avg_ret']:+.2f}%, {hist_stats['total']}회 발생)" if hist_stats else "데이터 부족",
     "매크로_시장스위치": f"{macro_data['badge']} - {macro_data['desc']}",
     "매크로_지표": macro_data["metrics"],
@@ -709,14 +942,14 @@ market_data = {
 # ==========================================
 
 # ------------------------------------------
-# [화면 A] 실시간 분석 모드 (3단계 구조 완전체)
+# [화면 A] 실시간 분석 모드
 # ------------------------------------------
 if app_mode == "📊 실시간 분석 모드":
     if auto_exit_msg:
         if auto_exit_msg[0] == "success": st.success(auto_exit_msg[1])
         else: st.error(auto_exit_msg[1])
 
-    # --- [1단계] 상단 1줄 매크로 시장 온도계 (ON/OFF 스위치) ---
+    # --- 상단 1줄 매크로 시장 온도계 ---
     m_c1, m_c2, m_c3, m_c4, m_c5 = st.columns([1.4, 1, 1, 1, 1])
     with m_c1:
         if macro_data["state"] == "ON":
@@ -740,7 +973,19 @@ if app_mode == "📊 실시간 분석 모드":
         v = m_metrics["미 국채 10년"]
         st.metric("🏦 미 국채 10년", f"{v['price']:.2f}%" if v['price'] else "-", f"{v['chg_pct']:+.2f}%", delta_color="inverse")
 
-    st.caption(f"🌡️ **시장 온도계 진단:** {macro_data['desc']}")
+    st.caption(f"🌡️ **시장 온도계:** {macro_data['desc']}")
+
+    # --- [2단계] 한국장 수급 · DART 공시 · VCP 요약 바 ---
+    if user_input_ticker.endswith(('.KS', '.KQ')):
+        k_c1, k_c2, k_c3 = st.columns([1.4, 1.3, 1])
+        k_c1.info(f"🏦 **수급:** {krx_flow['summary']}")
+        if dart_info.get("bad_count", 0) > 0:
+            k_c2.error(f"📢 **공시 주의:** {dart_info['summary']}")
+        else:
+            k_c2.info(f"📢 **DART:** {dart_info['summary']}")
+        vcp_badge = "✅ 합격" if vcp_data["total"] >= 60 else "⚠️ 미달"
+        k_c3.info(f"📐 **VCP 점수:** {vcp_data['total']}점 / 60점 ({vcp_badge})")
+
     st.markdown("---")
 
     col1, col2 = st.columns([1.75, 1])
@@ -749,7 +994,7 @@ if app_mode == "📊 실시간 분석 모드":
         st.markdown(
             f"#### 📊 {display_name} ({chart_interval}) &nbsp;&nbsp; "
             f"<span style='font-size:26px; color:#E31C2D; font-weight:bold;'>{fmt_price(current_price)}</span> "
-            f"<span style='font-size:14px; color:gray;'>(최근 5봉 {ret_5d:+.2f}% | 거래량 {vol_ratio_now:.0f}%)</span>",
+            f"<span style='font-size:14px; color:gray;'>(최근 5봉 {ret_5d:+.2f}% | 거래량 {vol_ratio_now:.0f}% | VCP {vcp_data['total']}점)</span>",
             unsafe_allow_html=True
         )
 
@@ -895,11 +1140,9 @@ if app_mode == "📊 실시간 분석 모드":
         if explanations:
             for exp in explanations:
                 st.info(exp)
-        else:
-            st.caption("위 설정에서 보조지표를 켜면 현재 차트 기준 실시간 해석이 여기에 표시됩니다.")
 
     with col2:
-        st.markdown("#### 🚦 오늘의 매매 신호등 (2단계: 코드 타점)")
+        st.markdown("#### 🚦 오늘의 매매 신호등 (코드 타점 + VCP)")
 
         style_options = {
             "🔥 공격형 (수익이 손실의 1.2배 이상)": 1.2,
@@ -913,26 +1156,34 @@ if app_mode == "📊 실시간 분석 모드":
             f"💡 **100만 원 투자 시 계산해 보면?**\n\n"
             f"• 맞추면 약 **+{sim_gain_man}만 원** 수익 (목표가 {fmt_price(take_profit)})\n"
             f"• 틀리면 약 **-{sim_loss_man}만 원** 손실 (손절가 {fmt_price(stop_loss)})\n"
-            f"👉 **벌 돈이 잃을 돈의 {actual_rr}배**인 자리입니다."
+            f"👉 **벌 돈이 잃을 돈의 {actual_rr}배** | **VCP 점수 {vcp_data['total']}점**"
         )
 
-        if actual_rr >= target_rr and quant_score >= 55:
+        if actual_rr >= target_rr and (quant_score >= 55 or vcp_data["total"] >= 60):
             if macro_data["state"] == "OFF":
-                st.warning(f"🟡 **개별 차트는 초록불이지만 시장 스위치 OFF!**\n\n종목 자리({actual_rr}배 / {quant_score}점)는 좋지만 거시 환경이 나빠 소액 접근을 권장합니다.")
+                st.warning(f"🟡 **개별 차트는 초록불이지만 시장 스위치 OFF!**\n\n종목 자리({actual_rr}배 / VCP {vcp_data['total']}점)는 좋지만 거시 환경이 나빠 소액 접근을 권장합니다.")
                 signal_status = "노란불 (시장 OFF 주의)"
             else:
-                st.success(f"🟢 **초록불: 진입하기 좋은 자리**\n\n손실 대비 먹을 폭이 넉넉하고 추세({quant_score}점)도 양호합니다.")
+                st.success(f"🟢 **초록불: 진입하기 좋은 자리**\n\n손실 대비 먹을 폭({actual_rr}배)과 추세({quant_score}점)·VCP({vcp_data['total']}점)가 양호합니다.")
                 signal_status = "초록불 (진입 적합)"
-        elif actual_rr >= target_rr * 0.75 and quant_score >= 45:
-            st.warning(f"🟡 **노란불: 조금 더 지켜보기**\n\n수익 배수({actual_rr}배)나 추세({quant_score}점)가 살짝 아쉽습니다. 눌림목을 기다려 보세요.")
+        elif actual_rr >= target_rr * 0.75 and (quant_score >= 45 or vcp_data["total"] >= 50):
+            st.warning(f"🟡 **노란불: 조금 더 지켜보기**\n\n수익 배수({actual_rr}배)나 VCP({vcp_data['total']}점)가 살짝 아쉽습니다. 눌림목을 기다려 보세요.")
             signal_status = "노란불 (관망/조건부)"
         else:
             st.error(f"🔴 **빨간불: 지금은 추격 매수 주의**\n\n먹을 폭 대비 잃을 위험이 크거나 추세가 약합니다.")
             signal_status = "빨간불 (매매 부적합)"
 
-        r_tab1, r_tab2, r_tab3 = st.tabs(["📊 통계·팁", "🤖 AI 거부권", "🛒 반자동 주문"])
+        r_tab1, r_tab2, r_tab3 = st.tabs(["📊 통계·VCP·팁", "🤖 AI 거부권", "🛒 반자동 주문"])
 
         with r_tab1:
+            st.markdown(f"**📐 VCP 변동성 수축 점수: {vcp_data['total']}점 / 100점**")
+            st.caption(vcp_data["detail"])
+            if dart_info["items"]:
+                with st.expander(f"📢 최근 7일 DART 공시 원문 ({dart_info['count']}건)", expanded=False):
+                    for d_item in dart_info["items"]:
+                        st.caption(f"• {d_item}")
+
+            st.markdown("---")
             if hist_stats:
                 st.markdown("**📊 과거 1년 비슷한 차트였을 때 (5일 뒤)**")
                 st.caption(f"조건: {hist_stats['cond_desc']}")
@@ -956,28 +1207,28 @@ if app_mode == "📊 실시간 분석 모드":
             )
 
         with r_tab2:
-            st.caption("5인 AI(차트·뉴스·애널리스트·매크로·리스크)가 치명적 함정이 없는지 거부권(Veto)을 심사합니다.")
+            st.caption("5인 AI가 VCP 점수·외국인/기관 수급·DART 공시·한국장 거래세/VI 규칙까지 교차 검증합니다.")
             if st.button("🚀 5인 AI 최종 검수 & 거부권 심사 실행", type="primary", use_container_width=True):
-                with st.spinner('매크로 AI를 포함한 5인 AI가 거시경제·뉴스·재무·리스크를 교차 검증 중입니다...'):
+                with st.spinner('수급·공시·VCP·거시경제·한국장 규칙을 교차 검증 중입니다...'):
                     try:
                         llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.2)
                         market_data["현재_신호등_판정"] = f"{signal_status} ({selected_style})"
                         data_str = json.dumps(market_data, ensure_ascii=False)
                         
                         chart_op = (PromptTemplate.from_template(
-                            "당신은 '차트 AI'입니다. 확률(%)을 지어내지 말고, 제공된 가격 데이터({data})를 바탕으로 현재 추세와 지지/저항 구조를 2줄로 진단하세요."
+                            "당신은 '차트·VCP AI'입니다. 제공된 가격 데이터와 VCP 점수({data})만 근거로 추세·수축 상태와 지지/저항을 2줄로 진단하세요. 없는 숫자는 절대 지어내지 마세요."
                         ) | llm).invoke({"data": data_str}).content
 
                         news_op = (PromptTemplate.from_template(
-                            "당신은 '뉴스 AI'입니다. 다음 당일 실제 뉴스들을 바탕으로 주가에 영향을 줄 핵심 호재/악재를 2줄로 요약하세요. 뜬구름 잡는 소리 금지. 뉴스: {news}"
-                        ) | llm).invoke({"news": news_list}).content
+                            "당신은 '뉴스·DART 공시 AI'입니다. 최신 뉴스({news})와 DART 공시({dart})를 바탕으로 주가에 영향을 줄 핵심 호재/악재를 2줄로 요약하세요."
+                        ) | llm).invoke({"news": news_list, "dart": dart_info["summary"]}).content
 
                         analyst_op = (PromptTemplate.from_template(
-                            "당신은 '애널리스트 AI'입니다. {name}의 재무제표(PER, PBR, ROE)와 최신 뉴스({data})를 바탕으로 현재 주가의 밸류에이션과 펀더멘털을 2줄로 팩트 분석하세요."
-                        ) | llm).invoke({"name": display_name, "data": data_str}).content
+                            "당신은 '수급·펀더멘털 AI'입니다. {name}의 재무제표, 외국인·기관 수급({flow}), DART 공시({data})를 바탕으로 수급 주체와 펀더멘털을 2줄로 팩트 분석하세요."
+                        ) | llm).invoke({"name": display_name, "flow": krx_flow["summary"], "data": data_str}).content
 
                         macro_op = (PromptTemplate.from_template(
-                            "당신은 '매크로 AI'입니다. 현재 매크로 스위치({macro_badge})와 지표({macro_metrics})를 바탕으로 지금 거시경제 환경이 {name} 매수에 우호적인지 불리한지 2줄로 명확히 진단하세요."
+                            "당신은 '매크로 AI'입니다. 현재 매크로 스위치({macro_badge})와 지표({macro_metrics})를 바탕으로 지금 거시경제 환경이 {name} 매수에 우호적인지 불리한지 2줄로 진단하세요."
                         ) | llm).invoke({
                             "macro_badge": macro_data["badge"],
                             "macro_metrics": json.dumps(macro_data["metrics"], ensure_ascii=False),
@@ -985,20 +1236,20 @@ if app_mode == "📊 실시간 분석 모드":
                         }).content
 
                         risk_op = (PromptTemplate.from_template(
-                            "당신은 '리스크 거부권 AI'입니다. [차트]: {chart} / [뉴스]: {news} / [애널리스트]: {analyst} / [매크로]: {macro} 의견을 비판적으로 검증하고, 지금 매수했을 때 가장 치명적인 함정과 거부권 발동 여부를 2줄로 지적하세요."
+                            "당신은 '리스크 거부권 AI'입니다. [차트]: {chart} / [뉴스·공시]: {news} / [수급·재무]: {analyst} / [매크로]: {macro} 의견과 한국장 규칙(거래세·VI·상하한가)을 기준으로 가장 치명적인 함정과 거부권 발동 여부를 2줄로 지적하세요."
                         ) | llm).invoke({"chart": chart_op, "news": news_op, "analyst": analyst_op, "macro": macro_op}).content
                         
                         decision_prompt = PromptTemplate.from_template(
                             "당신은 실전 프랍 트레이딩 데스크의 '최종 투자위원회 AI'입니다.\n"
-                            "⚠️ 절대 규칙: 근거 없는 상승/하락 확률(%)을 임의로 지어내지 마세요. 반드시 데이터에 적힌 실제 가격(진입가, 목표가, 손절가, 칼손절가)을 직접 인용하세요.\n\n"
+                            "⚠️ 절대 규칙: 제공되지 않은 미래 수익률이나 근거 없는 목표가를 절대 지어내지 마세요. 반드시 데이터에 적힌 실제 가격(진입가, 목표가, 손절가, 칼손절가), VCP 점수, 수급 일수, 공시 현황, 거래세 비용을 직접 인용하세요.\n\n"
                             "[정량 팩트 데이터]: {data}\n"
-                            "[차트 AI]: {chart}\n[뉴스 AI]: {news}\n[애널리스트 AI]: {analyst}\n[매크로 AI]: {macro}\n[리스크 AI]: {risk}\n\n"
+                            "[차트·VCP AI]: {chart}\n[뉴스·공시 AI]: {news}\n[수급·재무 AI]: {analyst}\n[매크로 AI]: {macro}\n[리스크 AI]: {risk}\n\n"
                             "반드시 아래 5가지 항목으로 명확하게 작성하세요:\n"
                             "0. 🚦 최종 거부권 판정: [✅ 통과(PASS) / ⚠️ 조건부 주의(CAUTION) / 🚫 매수 거부권 발동(VETO)] 중 하나를 첫 줄에 명시하고 핵심 이유 1줄\n"
-                            "1. 📌 현재 국면 진단 (1줄)\n"
-                            "2. 🛡️ 안정형 매매 시나리오 (구체적 가격 기반 진입 조건, 손절가, 목표가)\n"
+                            "1. 📌 현재 국면 진단 (VCP·수급·공시 반영 1줄)\n"
+                            "2. 🛡️ 안정형 매매 시나리오 (구체적 가격 기반 진입 조건, 손절가, 목표가, 거래세 감안)\n"
                             "3. 🔥 공격형(리스크 감수) 시나리오 (소액 진입 타이밍, 칼손절 가격, 빠른 익절 팁)\n"
-                            "4. 🚫 시나리오 무효화 조건 (구체적 가격 및 매크로·악재 기준)"
+                            "4. 🚫 시나리오 무효화 조건 (구체적 가격 및 수급 이탈·악재 기준)"
                         )
                         final_dec = (decision_prompt | llm).invoke({
                             "data": data_str, "chart": chart_op, "news": news_op,
@@ -1022,9 +1273,9 @@ if app_mode == "📊 실시간 분석 모드":
                     st.warning("⚠️ **AI 조건부 주의(CAUTION)** — 보수적 접근이 필요합니다.")
 
                 with st.expander("🌍 매크로 AI 진단 (금리·환율·지수)"): st.write(res.get("macro_op", "-"))
-                with st.expander("📈 차트 AI 진단 보기"): st.write(res["chart_op"])
-                with st.expander("📰 뉴스 AI 핵심 팩트"): st.write(res["news_op"])
-                with st.expander("🧐 애널리스트 AI (재무제표)"): st.write(res["analyst_op"])
+                with st.expander("📐 차트·VCP AI 진단 보기"): st.write(res["chart_op"])
+                with st.expander("📰 뉴스·DART 공시 AI 팩트"): st.write(res["news_op"])
+                with st.expander("🏦 수급·펀더멘털 AI 분석"): st.write(res["analyst_op"])
                 with st.expander("⚠️ 리스크 AI 경고 보기"): st.write(res["risk_op"])
                 
                 st.info(res["final_dec"])
@@ -1033,14 +1284,31 @@ if app_mode == "📊 실시간 분석 모드":
                     save_history(f"{now_str} {display_name}", res)
                     st.success("저장 성공! 복기 탭에서 확인하세요.")
             else:
-                st.caption("위 버튼을 누르면 매크로·뉴스·재무·차트를 종합해 거부권(Veto)과 실전 매매 계획서를 생성합니다.")
+                st.caption("위 버튼을 누르면 VCP·외국인/기관 수급·DART 공시·한국장 규칙을 종합해 거부권을 심사합니다.")
 
         with r_tab3:
-            st.markdown("**🛒 3단계: 반자동 주문 (진입은 클릭, 익절·손절은 자동 예약)**")
+            st.markdown("**🛒 반자동 주문 (종목당 20% 상한 · 현금 20% 의무 보유 적용)**")
             port = st.session_state.portfolio
             cur_hold = port["holdings"].get(display_name, {"qty": 0, "avg_price": 0, "tp": 0, "sl": 0, "mode": "-"})
 
-            st.caption(f"💵 모의 예수금: **{int(port['cash']):,}원** | 현재 보유: **{cur_hold['qty']}주**")
+            # 총 자산 계산 (현금 + 보유 주식 평가액)
+            total_stock_val = sum(
+                h["qty"] * (current_price if k == display_name else h["avg_price"])
+                for k, h in port["holdings"].items() if h.get("qty", 0) > 0
+            )
+            total_equity = port["cash"] + total_stock_val
+            min_cash_reserve = total_equity * 0.20          # 현금 20% 의무 유지선
+            max_single_stock_cap = total_equity * 0.20      # 단일 종목 최대 20% 상한
+            cur_stock_val = cur_hold["qty"] * current_price
+
+            avail_for_cash_rule = max(0.0, port["cash"] - min_cash_reserve)
+            avail_for_cap_rule = max(0.0, max_single_stock_cap - cur_stock_val)
+            allowed_buy_limit = min(avail_for_cash_rule, avail_for_cap_rule)
+
+            st.caption(
+                f"💵 예수금: **{int(port['cash']):,}원** (의무 현금 20%: {int(min_cash_reserve):,}원) | "
+                f"🛡️ 이 종목 추가 매수 가능 한도(20% 상한): **{int(allowed_buy_limit):,}원**"
+            )
 
             if macro_data["state"] == "OFF":
                 st.error("⚠️ 현재 **매크로 스위치 OFF** 상태입니다. 신규 매수 시 주의하세요.")
@@ -1057,23 +1325,29 @@ if app_mode == "📊 실시간 분석 모드":
             chosen_tp = take_profit
 
             invest_budget = st.number_input(
-                f"투자 예정 금액 ({currency_symbol})",
+                f"투자 희망 금액 ({currency_symbol})",
                 min_value=int(current_price) if current_price >= 1 else 1,
                 value=int(max(current_price, 1000000 if currency_symbol == "원" else 1000)),
                 step=100000 if currency_symbol == "원" else 100
             )
             effective_budget = invest_budget * 0.3 if is_agg else invest_budget
-            calc_qty = max(1, int(effective_budget // current_price)) if current_price > 0 else 1
+            capped_budget = min(effective_budget, allowed_buy_limit) if currency_symbol == "원" else effective_budget
+            calc_qty = int(capped_budget // current_price) if current_price > 0 else 0
             est_total = calc_qty * current_price
 
+            if currency_symbol == "원" and effective_budget > allowed_buy_limit:
+                st.warning(f"⚖️ **자금관리 잠금 작동:** 한 종목 20% 상한 및 현금 20% 의무 보유 규칙에 따라 매수 금액이 **{int(allowed_buy_limit):,}원({calc_qty}주)**으로 자동 제한됩니다.")
+
             st.caption(
-                f"👉 자동 계산 수량: **{calc_qty}주** (예상 금액 {fmt_price(est_total)}"
+                f"👉 최종 계산 수량: **{calc_qty}주** (예상 금액 {fmt_price(est_total)}"
                 f"{' · 공격형 30% 정찰병 적용' if is_agg else ''})"
             )
 
             o_col1, o_col2 = st.columns(2)
             if o_col1.button("🔴 반자동 매수 + 익절/손절 예약", type="primary", use_container_width=True):
-                if port["cash"] >= est_total:
+                if calc_qty <= 0:
+                    st.error("한 종목 최대 비중(20%) 또는 최소 현금(20%) 제한에 도달해 추가 매수할 수 없습니다.")
+                elif port["cash"] >= est_total:
                     port["cash"] -= est_total
                     new_qty = cur_hold["qty"] + calc_qty
                     new_avg = ((cur_hold["qty"] * cur_hold["avg_price"]) + est_total) / new_qty
@@ -1127,11 +1401,11 @@ if app_mode == "📊 실시간 분석 모드":
                     st.dataframe(pd.DataFrame(port["history"][::-1]), use_container_width=True, hide_index=True)
 
 # ------------------------------------------
-# [화면 E] 오늘의 스윙 포착 스캐너
+# [화면 E] 오늘의 스윙·VCP 포착 스캐너
 # ------------------------------------------
-elif app_mode == "🎯 오늘의 스윙 포착 스캐너":
-    st.subheader("🎯 오늘의 초록불 스윙 포착 스캐너 (토큰 0원 · 고속 스캔)")
-    st.caption(f"현재 시장 온도계: **{macro_data['badge']}** — 오늘 돈이 몰린 주도주 중 🟢 초록불 종목만 빠르게 추려냅니다.")
+elif app_mode == "🎯 오늘의 스윙·VCP 포착 스캐너":
+    st.subheader("🎯 오늘의 초록불 · VCP 포착 스캐너 (토큰 0원 · 고속 스캔)")
+    st.caption(f"현재 시장 온도계: **{macro_data['badge']}** — 오늘 주도주 중 손익비 초록불 및 VCP(변동성 수축) 60점 이상 후보를 추려냅니다.")
 
     sc_top1, sc_top2 = st.columns([1.4, 1])
     with sc_top1:
@@ -1152,7 +1426,7 @@ elif app_mode == "🎯 오늘의 스윙 포착 스캐너":
 
     include_yellow = st.checkbox("🟡 초록불이 적을 때 '노란불(관심)' 종목도 함께 보기", value=True)
 
-    if st.button("🚀 초록불 종목 고속 스캔 시작 (약 5~10초 소요 · AI 토큰 0원)", type="primary", use_container_width=True):
+    if st.button("🚀 초록불 · VCP 고속 스캔 시작 (약 5~10초 소요 · AI 토큰 0원)", type="primary", use_container_width=True):
         target_dict = get_scan_universe(scan_scope, st.session_state.favorites, popular_stocks)
         tickers = list(target_dict.values())
         code_to_name = {v: k for k, v in target_dict.items()}
@@ -1160,7 +1434,7 @@ elif app_mode == "🎯 오늘의 스윙 포착 스캐너":
         if not tickers:
             st.warning("스캔할 종목이 없습니다. 즐겨찾기나 그룹을 확인해 주세요.")
         else:
-            with st.spinner(f"총 {len(tickers)}개 종목의 3개월 치 차트를 일괄 분석 중입니다..."):
+            with st.spinner(f"총 {len(tickers)}개 종목의 3개월 치 차트 및 VCP 점수를 일괄 분석 중입니다..."):
                 try:
                     raw = yf.download(tickers, period="3mo", interval="1d", group_by="ticker", progress=False, threads=True)
                     all_analyzed = []
@@ -1193,14 +1467,14 @@ elif app_mode == "🎯 오늘의 스윙 포착 스캐너":
                                 "신호등": ev["signal"],
                                 "종목명": code_to_name[code],
                                 "현재가": p_str,
+                                "VCP 점수": ev["vcp_score"],
                                 "100만 원 예상": f"+{sim_g}만 / -{sim_l}만",
                                 "수익 배수": f"{ev['rr']}배",
                                 "추세 점수": ev["quant_score"],
                                 "거래량 비율": f"{ev['vol_ratio']:.0f}%",
-                                "RSI": ev["rsi"],
                                 "_sort_sig": 0 if is_green else (1 if is_yellow else 2),
-                                "_sort_score": ev["quant_score"],
-                                "_sort_rr": ev["rr"]
+                                "_sort_vcp": ev["vcp_score"],
+                                "_sort_score": ev["quant_score"]
                             }
                             all_analyzed.append(row_item)
                             if is_green or (include_yellow and is_yellow):
@@ -1208,8 +1482,8 @@ elif app_mode == "🎯 오늘의 스윙 포착 스캐너":
                         except Exception:
                             continue
 
-                    all_analyzed.sort(key=lambda x: (x["_sort_sig"], -x["_sort_score"], -x["_sort_rr"]))
-                    filtered_results.sort(key=lambda x: (x["_sort_sig"], -x["_sort_score"], -x["_sort_rr"]))
+                    all_analyzed.sort(key=lambda x: (x["_sort_sig"], -x["_sort_vcp"], -x["_sort_score"]))
+                    filtered_results.sort(key=lambda x: (x["_sort_sig"], -x["_sort_vcp"], -x["_sort_score"]))
                     st.session_state.scan_all = all_analyzed
                     st.session_state.scan_results = filtered_results
                     st.session_state.scan_total_req = len(tickers)
@@ -1227,17 +1501,17 @@ elif app_mode == "🎯 오늘의 스윙 포착 스캐너":
 
         st.info(f"📡 **스캔 진단:** 총 {tot_req}개 중 **{len(all_list)}개 정상 분석 완료** (🟢 초록불 {green_cnt}개 | 🟡 노란불 {yellow_cnt}개 | 🔴 빨간불 {red_cnt}개)")
 
-        display_cols = ["신호등", "종목명", "현재가", "100만 원 예상", "수익 배수", "추세 점수", "거래량 비율", "RSI"]
+        display_cols = ["신호등", "종목명", "현재가", "VCP 점수", "100만 원 예상", "수익 배수", "추세 점수", "거래량 비율"]
 
         if res_list:
             st.success(f"🎉 조건에 맞는 총 **{len(res_list)}개** 종목이 포착되었습니다!")
             st.dataframe(pd.DataFrame(res_list)[display_cols], use_container_width=True, hide_index=True)
 
-            st.markdown("#### 🔍 원클릭 차트 & AI 최종 검수로 이동")
+            st.markdown("#### 🔍 원클릭 수급·DART 공시 & AI 최종 검수로 이동")
             btn_cols = st.columns(4)
             for idx, item in enumerate(res_list[:12]):
                 s_name = item["종목명"]
-                label = f"{item['신호등'][:1]} {s_name}"
+                label = f"{item['신호등'][:1]} {s_name} (VCP {item['VCP 점수']})"
                 if btn_cols[idx % 4].button(label, key=f"go_scan_{idx}_{s_name}", use_container_width=True):
                     if s_name in popular_stocks:
                         st.session_state.current_search = s_name
@@ -1445,7 +1719,7 @@ elif app_mode == "💰 모의투자 트레이딩룸":
             with st.spinner("분석 중..."):
                 try:
                     llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
-                    brief = (PromptTemplate.from_template("현재 주가, 매크로 시장 상태, 목표가, 손절가, 최신 뉴스를 바탕으로 모의 매수/매도 관점을 3줄 요약. 데이터: {data}") | llm).invoke({"data": market_data}).content
+                    brief = (PromptTemplate.from_template("현재 주가, 매크로 시장 상태, VCP 점수, 수급, 공시를 바탕으로 모의 매수/매도 관점을 3줄 요약. 데이터: {data}") | llm).invoke({"data": market_data}).content
                     st.info(brief)
                 except Exception:
                     st.error("AI 오류")
@@ -1487,14 +1761,14 @@ elif app_mode == "💰 모의투자 트레이딩룸":
 st.markdown("---")
 st.markdown("### 💬 무엇이든 물어보세요 (실시간 주주총회 챗봇)")
 
-user_q = st.chat_input("방금 분석한 결과나 차트에 대해 질문해 보세요...")
+user_q = st.chat_input("방금 분석한 결과나 VCP·수급·공시에 대해 질문해 보세요...")
 if user_q:
     st.chat_message("user").write(user_q)
     with st.spinner("답변을 준비 중입니다..."):
         try:
             llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
             current_context = market_data if 'market_data' in locals() else "스캐너 모드 실행 중" 
-            qa_prompt = PromptTemplate.from_template("투자 비서입니다. 사용자 질문: '{question}'\n팩트 데이터: {data}")
+            qa_prompt = PromptTemplate.from_template("투자 비서입니다. 없는 숫자는 지어내지 말고 제공된 팩트 데이터만 근거로 답하세요. 사용자 질문: '{question}'\n팩트 데이터: {data}")
             answer = (qa_prompt | llm).invoke({"question": user_q, "data": current_context}).content
             st.chat_message("assistant").write(answer)
         except Exception:
