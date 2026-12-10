@@ -8,19 +8,16 @@ import os
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zipfile
+import io
 from datetime import datetime, timedelta
+from bs4 import BeautifulSoup
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import PromptTemplate
 import pandas as pd
-
-try:
-    import OpenDartReader
-    DART_AVAILABLE = True
-except Exception:
-    DART_AVAILABLE = False
 
 # ==========================================
 # 0. 초기 설정 및 API 키 로드
@@ -34,7 +31,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.1]")
+st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.2]")
 
 if 'portfolio' not in st.session_state:
     st.session_state.portfolio = {
@@ -56,17 +53,10 @@ def get_secret_key(key_name):
 # 0-1. 순수 Pandas 보조지표 & VCP(변동성 수축) 채점 엔진
 # ==========================================
 def calculate_vcp_score(df_in):
-    """
-    VCP (Volatility Contraction Pattern) 100점 만점 채점기
-    1. 고점 근접 (25점): 60일 최고가 대비 현재가 위치
-    2. 상승 추세 (25점): 60일 수익률 및 20일선 상회 여부
-    3. 변동폭 수축 (25점): 최근 10일 일중 변동폭이 앞선 20일 대비 줄어들었는지
-    4. 거래량 감소 (25점): 최근 10일 평균 거래량이 앞선 20일 대비 감소했는지
-    """
     try:
         if df_in is None or len(df_in) < 35:
             return {"total": 0, "high_prox": 0, "trend": 0, "contraction": 0, "vol_dry": 0, "detail": "데이터 부족"}
-        
+
         d = df_in.tail(60).copy()
         close = d['Close'].astype(float)
         high = d['High'].astype(float)
@@ -76,7 +66,6 @@ def calculate_vcp_score(df_in):
         cp = float(close.iloc[-1])
         high_60 = float(high.max())
 
-        # 1. 고점 근접 (25점)
         prox_ratio = (cp / high_60) if high_60 > 0 else 0
         if prox_ratio >= 0.96:
             s_high = 25.0
@@ -85,7 +74,6 @@ def calculate_vcp_score(df_in):
         else:
             s_high = 0.0
 
-        # 2. 상승 추세 (25점)
         base_p = float(close.iloc[0])
         ret_60 = ((cp - base_p) / base_p) * 100 if base_p > 0 else 0
         ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
@@ -98,7 +86,6 @@ def calculate_vcp_score(df_in):
             s_trend += 7.0
         s_trend = min(25.0, s_trend)
 
-        # 3. 변동폭 수축 (25점)
         daily_range = ((high - low) / close.replace(0, 1e-9)) * 100
         prev_range = float(daily_range.iloc[-30:-10].mean()) if len(daily_range) >= 30 else float(daily_range.mean())
         curr_range = float(daily_range.iloc[-10:].mean())
@@ -108,7 +95,6 @@ def calculate_vcp_score(df_in):
         else:
             s_cont = 5.0
 
-        # 4. 거래량 감소 (25점)
         prev_vol = float(vol.iloc[-30:-10].mean()) if len(vol) >= 30 else float(vol.mean())
         curr_vol = float(vol.iloc[-10:].mean())
         if prev_vol > 0 and curr_vol < prev_vol:
@@ -125,12 +111,8 @@ def calculate_vcp_score(df_in):
             f"거래량감소 {s_vol}/25 (×{curr_vol/prev_vol if prev_vol>0 else 1:.2f})"
         )
         return {
-            "total": total,
-            "high_prox": s_high,
-            "trend": s_trend,
-            "contraction": s_cont,
-            "vol_dry": s_vol,
-            "detail": detail
+            "total": total, "high_prox": s_high, "trend": s_trend,
+            "contraction": s_cont, "vol_dry": s_vol, "detail": detail
         }
     except Exception:
         return {"total": 0, "high_prox": 0, "trend": 0, "contraction": 0, "vol_dry": 0, "detail": "계산 오류"}
@@ -175,7 +157,7 @@ def add_technical_indicators(df_in):
     return d
 
 # ==========================================
-# 0-2. 한국장 외국인·기관 수급 (해외서버 우회) & DART 공시 수집 엔진
+# 0-2. 무설치 직통 수급(BeautifulSoup) & DART REST API 엔진
 # ==========================================
 def calc_consecutive_days(series_vals):
     if len(series_vals) == 0:
@@ -194,48 +176,38 @@ def calc_consecutive_days(series_vals):
 
 @st.cache_data(ttl=1800)
 def fetch_krx_investor_flow(yf_symbol):
-    """한국 종목(.KS/.KQ)의 최근 10거래일 외국인·기관 연속 수급 및 순매수 강도 (해외 서버 차단 우회 버전)"""
+    """추가 패키지 없이 BeautifulSoup으로 네이버 금융 외인·기관 수급 직통 수집"""
     if not yf_symbol.endswith(('.KS', '.KQ')):
         return {"is_kr": False, "summary": "미국 주식 (KRX 수급 해당 없음)", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
-    
+
     clean_code = yf_symbol.split('.')[0]
     try:
         url = f"https://finance.naver.com/item/frgn.naver?code={clean_code}"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         resp = requests.get(url, headers=headers, timeout=6)
-        resp.encoding = 'euc-kr'
-        
-        tables = pd.read_html(resp.text)
-        target_df = None
-        for t in tables:
-            cols_str = " ".join([str(c) for c in t.columns])
-            if "기관" in cols_str and "외국인" in cols_str and "순매매량" in cols_str:
-                target_df = t
+        soup = BeautifulSoup(resp.content.decode('euc-kr', 'replace'), 'html.parser')
+
+        rows_data = []
+        for tr in soup.find_all('tr'):
+            tds = [td.get_text(strip=True) for td in tr.find_all('td')]
+            if len(tds) >= 7 and re.match(r'\d{4}\.\d{2}\.\d{2}', tds[0]):
+                try:
+                    vol_v = int(tds[4].replace(',', ''))
+                    inst_v = int(tds[5].replace(',', '').replace('+', ''))
+                    for_v = int(tds[6].replace(',', '').replace('+', ''))
+                    rows_data.append((tds[0], vol_v, inst_v, for_v))
+                except Exception:
+                    continue
+            if len(rows_data) >= 10:
                 break
-        
-        if target_df is None or target_df.empty:
-            return {"is_kr": True, "summary": "수급 표 파싱 지연", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
 
-        target_df.columns = ["_".join([str(x) for x in col if str(x) != "nan"]) for col in target_df.columns]
-        target_df = target_df.dropna(how="all")
+        if len(rows_data) < 3:
+            return {"is_kr": True, "summary": "수급 데이터 일시 지연", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
 
-        date_col = [c for c in target_df.columns if "날짜" in c][0]
-        inst_col = [c for c in target_df.columns if "기관" in c and "순매매" in c][0]
-        for_col = [c for c in target_df.columns if "외국인" in c and "순매매" in c][0]
-        vol_col = [c for c in target_df.columns if "거래량" in c][0]
-
-        clean_df = target_df[target_df[date_col].astype(str).str.contains(r"\d{4}\.\d{2}\.\d{2}", na=False)].head(10).copy()
-        if len(clean_df) < 3:
-            return {"is_kr": True, "summary": "수급 데이터 부족", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
-
-        clean_df = clean_df.iloc[::-1]
-
-        def to_num(s):
-            return pd.to_numeric(s.astype(str).str.replace(",", "").str.replace("+", ""), errors="coerce").fillna(0)
-
-        f_vals = to_num(clean_df[for_col]).tolist()
-        i_vals = to_num(clean_df[inst_col]).tolist()
-        v_vals = to_num(clean_df[vol_col]).tolist()
+        rows_data = rows_data[::-1]
+        v_vals = [r[1] for r in rows_data]
+        i_vals = [r[2] for r in rows_data]
+        f_vals = [r[3] for r in rows_data]
 
         f_streak = calc_consecutive_days(f_vals)
         i_streak = calc_consecutive_days(i_vals)
@@ -251,43 +223,70 @@ def fetch_krx_investor_flow(yf_symbol):
             f"거래량 대비 순매수 강도 {intensity:+.2f}%"
         )
         return {
-            "is_kr": True,
-            "summary": summary,
-            "foreign_streak": f_streak,
-            "inst_streak": i_streak,
-            "co_buy_days": co_buy_days,
-            "intensity": intensity
+            "is_kr": True, "summary": summary,
+            "foreign_streak": f_streak, "inst_streak": i_streak,
+            "co_buy_days": co_buy_days, "intensity": intensity
         }
     except Exception as e:
-        return {"is_kr": True, "summary": f"수급 조회 일시 지연 ({type(e).__name__})", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+        return {"is_kr": True, "summary": f"수급 조회 지연 ({type(e).__name__})", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+
+@st.cache_data(ttl=86400)
+def get_dart_corp_map(dart_key):
+    """DART 공식 API에서 전체 종목코드(6자리) -> 고유번호(8자리) 매핑표 다운로드 (1일 캐싱)"""
+    try:
+        url = f"https://opendart.fss.or.kr/api/corpCode.xml?crtfc_key={dart_key}"
+        resp = requests.get(url, timeout=15)
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            xml_bytes = zf.read('CORPCODE.xml')
+        root = ET.fromstring(xml_bytes)
+        mapping = {}
+        for item in root.findall('list'):
+            sc = (item.findtext('stock_code') or '').strip()
+            cc = (item.findtext('corp_code') or '').strip()
+            if sc and cc:
+                mapping[sc] = cc
+        return mapping
+    except Exception:
+        return {}
 
 @st.cache_data(ttl=1800)
 def fetch_dart_disclosures(yf_symbol):
-    """DART API를 통한 최근 7일 공시 조회 및 호재/악재 분류"""
+    """OpenDartReader 없이 DART 공식 REST API 직통 호출"""
     if not yf_symbol.endswith(('.KS', '.KQ')):
         return {"is_kr": False, "summary": "미국 주식 (DART 해당 없음)", "count": 0, "items": []}
 
     dart_key = get_secret_key("DART_API_KEY")
-    if not DART_AVAILABLE:
-        return {"is_kr": True, "summary": "OpenDartReader 미설치 (requirements 확인)", "count": 0, "items": []}
     if not dart_key:
-        return {"is_kr": True, "summary": "DART_API_KEY 미인식 (Secrets 저장 후 Reboot app 필요)", "count": 0, "items": []}
+        return {"is_kr": True, "summary": "DART_API_KEY 미인식 (Secrets 확인 후 Reboot app 필요)", "count": 0, "items": []}
 
     clean_code = yf_symbol.split('.')[0]
     try:
-        dart = OpenDartReader(dart_key)
-        start_str = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
-        disc_df = dart.list(clean_code, start=start_str)
+        corp_map = get_dart_corp_map(dart_key)
+        corp_code = corp_map.get(clean_code)
+        if not corp_code:
+            return {"is_kr": True, "summary": "DART 고유번호 매핑 대기 중", "count": 0, "items": []}
 
-        if disc_df is None or disc_df.empty:
+        bgn_de = (datetime.now() - timedelta(days=7)).strftime("%Y%m%d")
+        end_de = datetime.now().strftime("%Y%m%d")
+        api_url = (
+            f"https://opendart.fss.or.kr/api/list.json?"
+            f"crtfc_key={dart_key}&corp_code={corp_code}&bgn_de={bgn_de}&end_de={end_de}&page_count=10"
+        )
+        data = requests.get(api_url, timeout=6).json()
+        status = data.get("status")
+
+        if status == "013":
             return {"is_kr": True, "summary": "최근 7일 공시 0건 (특이사항 없음)", "count": 0, "items": []}
+        if status != "000":
+            return {"is_kr": True, "summary": f"DART 응답 코드({status}): {data.get('message', '')}", "count": 0, "items": []}
 
+        items_list = data.get("list", [])
         good_kw = ["단일판매", "공급계약", "자기주식취득", "무상증자", "영업(잠정)실적", "배당"]
         bad_kw = ["유상증자", "전환사채", "신주인수권부사채", "불성실공시", "횡령", "배임", "감자", "영업정지"]
 
         good_cnt, bad_cnt, neu_cnt = 0, 0, 0
         titles = []
-        for _, row in disc_df.head(5).iterrows():
+        for row in items_list[:5]:
             r_nm = str(row.get('report_nm', ''))
             r_dt = str(row.get('rcept_dt', ''))
             titles.append(f"[{r_dt}] {r_nm}")
@@ -298,17 +297,14 @@ def fetch_dart_disclosures(yf_symbol):
             else:
                 neu_cnt += 1
 
-        tot = len(disc_df)
+        tot = len(items_list)
         summary = f"최근 7일 공시 {tot}건 (호재성 {good_cnt} · 악재성 {bad_cnt} · 일반/지분 {neu_cnt})"
         return {
-            "is_kr": True,
-            "summary": summary,
-            "count": tot,
-            "bad_count": bad_cnt,
-            "items": titles
+            "is_kr": True, "summary": summary,
+            "count": tot, "bad_count": bad_cnt, "items": titles
         }
     except Exception as e:
-        return {"is_kr": True, "summary": f"DART 공시 조회 지연 ({type(e).__name__})", "count": 0, "items": []}
+        return {"is_kr": True, "summary": f"DART 조회 지연 ({type(e).__name__})", "count": 0, "items": []}
 
 # ==========================================
 # 1. 히스토리(스냅샷) 저장 및 불러오기
@@ -340,7 +336,7 @@ def fetch_realtime_news(query):
         resp = requests.get(rss_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
         root = ET.fromstring(resp.content)
         items = root.findall('./channel/item')
-        
+
         headlines = []
         for item in items[:5]:
             title = item.find('title').text
@@ -357,7 +353,7 @@ def fetch_detailed_news(query, max_items=12):
         resp = requests.get(rss_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
         root = ET.fromstring(resp.content)
         items = root.findall('./channel/item')
-        
+
         news_items = []
         for item in items[:max_items]:
             raw_title = item.find('title').text or ""
@@ -528,10 +524,10 @@ popular_stocks = get_all_stocks()
 # 4. 사이드바 (메뉴, 즐겨찾기, 종목 검색)
 # ==========================================
 MENU_LIST = [
-    "📊 실시간 분석 모드", 
+    "📊 실시간 분석 모드",
     "🎯 오늘의 스윙·VCP 포착 스캐너",
     "📰 종목 뉴스 검색실",
-    "🗓️ 과거 시나리오 복기 및 비교", 
+    "🗓️ 과거 시나리오 복기 및 비교",
     "💰 모의투자 트레이딩룸",
     "📚 주식 초보 보조지표 공부방"
 ]
@@ -554,14 +550,14 @@ st.sidebar.markdown("---")
 
 st.sidebar.header("⭐ 내 즐겨찾기 관리")
 st.session_state.favorites = st.sidebar.multiselect(
-    "즐겨찾기 목록 편집", 
-    options=list(popular_stocks.keys()), 
+    "즐겨찾기 목록 편집",
+    options=list(popular_stocks.keys()),
     default=st.session_state.favorites
 )
 
 fav_cols = st.sidebar.columns(3)
 for i, fav in enumerate(st.session_state.favorites):
-    if fav_cols[i % 3].button(fav.split()[0], key=f"fav_{fav}"): 
+    if fav_cols[i % 3].button(fav.split()[0], key=f"fav_{fav}"):
         st.session_state.current_search = fav
         if "current_analysis" in st.session_state:
             del st.session_state.current_analysis
@@ -590,9 +586,9 @@ currency_symbol = "원" if user_input_ticker.endswith(('.KS', '.KQ')) else "$"
 
 chart_interval = st.sidebar.selectbox("봉 주기 선택 (실시간 반영)", ["1일봉", "1시간봉", "5분봉", "1분봉"])
 interval_map = {
-    "1일봉": ("6mo", "1d"), 
-    "1시간봉": ("1mo", "1h"), 
-    "5분봉": ("5d", "5m"), 
+    "1일봉": ("6mo", "1d"),
+    "1시간봉": ("1mo", "1h"),
+    "5분봉": ("5d", "5m"),
     "1분봉": ("1d", "1m")
 }
 period_str, interval_str = interval_map[chart_interval]
@@ -606,18 +602,20 @@ if st.sidebar.button("🔄 실시간 시세 즉시 업데이트", type="primary"
 # ==========================================
 @st.cache_data(ttl=60)
 def load_stable_data(symbol, period, interval, name_for_news):
-    if not symbol: return None, [], {}
-    
+    if not symbol:
+        return None, [], {}
+
     try:
         ticker = yf.Ticker(symbol)
         df = ticker.history(period=period, interval=interval)
-        
+
         if df.empty or len(df) < 10:
             df = ticker.history(period="6mo", interval="1d")
-            
+
         df = df.dropna(subset=['Close'])
-        if df.empty: return None, [], {}
-        
+        if df.empty:
+            return None, [], {}
+
         try:
             info = ticker.info
             financials = {
@@ -636,11 +634,13 @@ def load_stable_data(symbol, period, interval, name_for_news):
 
 @st.cache_data(ttl=3600)
 def get_historical_hit_rate(symbol):
-    if not symbol: return None
+    if not symbol:
+        return None
     try:
         df_1y = yf.Ticker(symbol).history(period="1y", interval="1d")
-        if df_1y.empty or len(df_1y) < 40: return None
-        
+        if df_1y.empty or len(df_1y) < 40:
+            return None
+
         close = df_1y['Close'].astype(float)
         df_1y['EMA_20'] = close.ewm(span=20, adjust=False).mean()
         ema12 = close.ewm(span=12, adjust=False).mean()
@@ -649,26 +649,28 @@ def get_historical_hit_rate(symbol):
         df_1y['MACDs_12_26_9'] = df_1y['MACD_12_26_9'].ewm(span=9, adjust=False).mean()
 
         df_1y = df_1y.dropna(subset=['Close', 'EMA_20', 'MACD_12_26_9', 'MACDs_12_26_9'])
-        if len(df_1y) < 15: return None
-        
+        if len(df_1y) < 15:
+            return None
+
         df_1y['future_5d_ret'] = (df_1y['Close'].shift(-5) - df_1y['Close']) / df_1y['Close'] * 100
-        
+
         cur_ema_above = df_1y['Close'].iloc[-1] > df_1y['EMA_20'].iloc[-1]
         cur_macd_golden = df_1y['MACD_12_26_9'].iloc[-1] > df_1y['MACDs_12_26_9'].iloc[-1]
-        
+
         past_df = df_1y.iloc[:-5]
         matched = past_df[
             ((past_df['Close'] > past_df['EMA_20']) == cur_ema_above) &
             ((past_df['MACD_12_26_9'] > past_df['MACDs_12_26_9']) == cur_macd_golden)
         ]
-        
+
         total_cnt = len(matched)
-        if total_cnt == 0: return None
-        
+        if total_cnt == 0:
+            return None
+
         win_cnt = (matched['future_5d_ret'] > 0).sum()
         win_rate = (win_cnt / total_cnt) * 100
         avg_ret = matched['future_5d_ret'].mean()
-        
+
         cond_desc = f"20일선 {'상회' if cur_ema_above else '하회'} + MACD {'골든크로스' if cur_macd_golden else '데드크로스'}"
         return {
             "cond_desc": cond_desc,
@@ -680,7 +682,6 @@ def get_historical_hit_rate(symbol):
     except Exception:
         return None
 
-# --- [공통 엔진] 초록불 + VCP 통합 계산기 ---
 def evaluate_trade_signal(df_in, target_rr=1.5):
     if df_in is None or df_in.empty:
         return None
@@ -752,16 +753,26 @@ def evaluate_trade_signal(df_in, target_rr=1.5):
     rr = round(rw_pct / r_pct, 2)
 
     q_score = 50
-    if cp > e20_v: q_score += 12
-    else: q_score -= 15
-    if macd_v > macds_v: q_score += 12
-    else: q_score -= 15
-    if 50 <= rsi_v <= 68: q_score += 10
-    elif rsi_v < 30: q_score += 8
-    elif rsi_v > 70: q_score -= 12
-    else: q_score -= 5
-    if vol_rat >= 150: q_score += 10
-    elif vol_rat < 60: q_score -= 5
+    if cp > e20_v:
+        q_score += 12
+    else:
+        q_score -= 15
+    if macd_v > macds_v:
+        q_score += 12
+    else:
+        q_score -= 15
+    if 50 <= rsi_v <= 68:
+        q_score += 10
+    elif rsi_v < 30:
+        q_score += 8
+    elif rsi_v > 70:
+        q_score -= 12
+    else:
+        q_score -= 5
+    if vol_rat >= 150:
+        q_score += 10
+    elif vol_rat < 60:
+        q_score -= 5
     q_score = max(5, min(95, q_score))
 
     vcp_res = calculate_vcp_score(d)
@@ -795,7 +806,6 @@ latest = df.iloc[-1]
 current_price = round(float(latest['Close']), 2)
 fmt_price = lambda p: f"{int(round(p)):,}원" if currency_symbol == "원" else f"${p:,.2f}"
 
-# --- 반자동 주문 자동 청산(익절/손절) 감시 트리거 ---
 auto_exit_msg = None
 port_ref = st.session_state.portfolio
 if display_name in port_ref["holdings"]:
@@ -922,7 +932,7 @@ market_rules_note = (
 )
 
 market_data = {
-    "종목명": display_name, 
+    "종목명": display_name,
     "현재가(기준진입가)": fmt_price(current_price),
     "최근_5봉_등락률": f"{ret_5d:+.2f}%",
     "평균대비_거래량비율": f"{vol_ratio_now}%",
@@ -948,16 +958,13 @@ market_data = {
 # ==========================================
 # 6. 메인 화면 분기
 # ==========================================
-
-# ------------------------------------------
-# [화면 A] 실시간 분석 모드
-# ------------------------------------------
 if app_mode == "📊 실시간 분석 모드":
     if auto_exit_msg:
-        if auto_exit_msg[0] == "success": st.success(auto_exit_msg[1])
-        else: st.error(auto_exit_msg[1])
+        if auto_exit_msg[0] == "success":
+            st.success(auto_exit_msg[1])
+        else:
+            st.error(auto_exit_msg[1])
 
-    # --- 상단 1줄 매크로 시장 온도계 ---
     m_c1, m_c2, m_c3, m_c4, m_c5 = st.columns([1.4, 1, 1, 1, 1])
     with m_c1:
         if macro_data["state"] == "ON":
@@ -966,7 +973,7 @@ if app_mode == "📊 실시간 분석 모드":
             st.warning(f"**{macro_data['badge']}**")
         else:
             st.error(f"**{macro_data['badge']}**")
-    
+
     m_metrics = macro_data["metrics"]
     with m_c2:
         v = m_metrics["코스피"]
@@ -983,7 +990,6 @@ if app_mode == "📊 실시간 분석 모드":
 
     st.caption(f"🌡️ **시장 온도계:** {macro_data['desc']}")
 
-    # --- 한국장 수급 · DART 공시 · VCP 요약 바 ---
     if user_input_ticker.endswith(('.KS', '.KQ')):
         k_c1, k_c2, k_c3 = st.columns([1.4, 1.3, 1])
         k_c1.info(f"🏦 **수급:** {krx_flow['summary']}")
@@ -1021,19 +1027,21 @@ if app_mode == "📊 실시간 분석 모드":
                 use_macd = st.checkbox("MACD (하단)", value=False)
                 use_obv = st.checkbox("OBV (하단)", value=False)
                 use_atr = st.checkbox("ATR (하단)", value=False)
-        
+
         has_sub_indicator = use_rsi or use_macd or use_obv or use_atr
         num_rows = 3 if has_sub_indicator else 2
         row_heights = [0.65, 0.13, 0.22] if has_sub_indicator else [0.8, 0.2]
 
         fig = make_subplots(rows=num_rows, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=row_heights)
         fig.add_trace(go.Candlestick(x=df.index, open=df['Open'], high=df['High'], low=df['Low'], close=df['Close'], name='주가'), row=1, col=1)
-        
+
         if use_bb and 'BB_Upper' in df.columns:
             fig.add_trace(go.Scatter(x=df.index, y=df['BB_Upper'], mode='lines', line=dict(color='gray', width=1, dash='dot')), row=1, col=1)
             fig.add_trace(go.Scatter(x=df.index, y=df['BB_Lower'], mode='lines', line=dict(color='gray', width=1, dash='dot')), row=1, col=1)
-        if use_ema and 'EMA_20' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['EMA_20'], mode='lines', line=dict(color='blue', width=1.5)), row=1, col=1)
-        if use_vwap and 'VWAP' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['VWAP'], mode='lines', line=dict(color='orange', width=1.5)), row=1, col=1)
+        if use_ema and 'EMA_20' in df.columns:
+            fig.add_trace(go.Scatter(x=df.index, y=df['EMA_20'], mode='lines', line=dict(color='blue', width=1.5)), row=1, col=1)
+        if use_vwap and 'VWAP' in df.columns:
+            fig.add_trace(go.Scatter(x=df.index, y=df['VWAP'], mode='lines', line=dict(color='orange', width=1.5)), row=1, col=1)
 
         if use_ichimoku and 'ISA_9' in df.columns and 'ISB_26' in df.columns:
             fig.add_trace(go.Scatter(x=df.index, y=df['ISA_9'], mode='lines', line=dict(width=0), showlegend=False), row=1, col=1)
@@ -1067,14 +1075,18 @@ if app_mode == "📊 실시간 분석 모드":
             )
 
         vol_col = 'Volume' if 'Volume' in df.columns else df.columns[4]
-        colors = ['red' if row['Close'] < row['Open'] else 'green' for index, row in df.iterrows()]
+        colors = ['red' if row['Close'] < row['Open'] else 'green' for _, row in df.iterrows()]
         fig.add_trace(go.Bar(x=df.index, y=df[vol_col], marker_color=colors), row=2, col=1)
 
         if has_sub_indicator:
-            if use_rsi and 'RSI_14' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['RSI_14'], mode='lines', line=dict(color='purple', width=1.5), name='RSI'), row=3, col=1)
-            if use_macd and 'MACD_12_26_9' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['MACD_12_26_9'], mode='lines', line=dict(color='teal', width=1.5), name='MACD'), row=3, col=1)
-            if use_obv and 'OBV' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['OBV'], mode='lines', line=dict(color='brown', width=1.5), name='OBV'), row=3, col=1)
-            if use_atr and 'ATRr_14' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['ATRr_14'], mode='lines', line=dict(color='black', width=1.5), name='ATR'), row=3, col=1)
+            if use_rsi and 'RSI_14' in df.columns:
+                fig.add_trace(go.Scatter(x=df.index, y=df['RSI_14'], mode='lines', line=dict(color='purple', width=1.5), name='RSI'), row=3, col=1)
+            if use_macd and 'MACD_12_26_9' in df.columns:
+                fig.add_trace(go.Scatter(x=df.index, y=df['MACD_12_26_9'], mode='lines', line=dict(color='teal', width=1.5), name='MACD'), row=3, col=1)
+            if use_obv and 'OBV' in df.columns:
+                fig.add_trace(go.Scatter(x=df.index, y=df['OBV'], mode='lines', line=dict(color='brown', width=1.5), name='OBV'), row=3, col=1)
+            if use_atr and 'ATRr_14' in df.columns:
+                fig.add_trace(go.Scatter(x=df.index, y=df['ATRr_14'], mode='lines', line=dict(color='black', width=1.5), name='ATR'), row=3, col=1)
 
         fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])], rangeslider_visible=False)
         fig.update_layout(margin=dict(l=5, r=5, t=10, b=5), height=660 if has_sub_indicator else 560, showlegend=False)
@@ -1178,7 +1190,7 @@ if app_mode == "📊 실시간 분석 모드":
             st.warning(f"🟡 **노란불: 조금 더 지켜보기**\n\n수익 배수({actual_rr}배)나 VCP({vcp_data['total']}점)가 살짝 아쉽습니다. 눌림목을 기다려 보세요.")
             signal_status = "노란불 (관망/조건부)"
         else:
-            st.error(f"🔴 **빨간불: 지금은 추격 매수 주의**\n\n먹을 폭 대비 잃을 위험이 크거나 추세가 약합니다.")
+            st.error("🔴 **빨간불: 지금은 추격 매수 주의**\n\n먹을 폭 대비 잃을 위험이 크거나 추세가 약합니다.")
             signal_status = "빨간불 (매매 부적합)"
 
         r_tab1, r_tab2, r_tab3 = st.tabs(["📊 통계·VCP·팁", "🤖 AI 거부권", "🛒 반자동 주문"])
@@ -1199,7 +1211,7 @@ if app_mode == "📊 실시간 분석 모드":
                 h_col1.metric("발생 횟수", f"{hist_stats['total']}회")
                 h_col2.metric("실제 승률", f"{hist_stats['win_rate']}%")
                 h_col3.metric("평균 수익", f"{hist_stats['avg_ret']:+.2f}%")
-            
+
             with st.expander(f"🧾 추세 점수 영수증 ({quant_score}점 / 100점)", expanded=False):
                 for line in score_receipt:
                     st.caption(f"• {line}")
@@ -1222,7 +1234,7 @@ if app_mode == "📊 실시간 분석 모드":
                         llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.2)
                         market_data["현재_신호등_판정"] = f"{signal_status} ({selected_style})"
                         data_str = json.dumps(market_data, ensure_ascii=False)
-                        
+
                         chart_op = (PromptTemplate.from_template(
                             "당신은 '차트·VCP AI'입니다. 제공된 가격 데이터와 VCP 점수({data})만 근거로 추세·수축 상태와 지지/저항을 2줄로 진단하세요. 없는 숫자는 절대 지어내지 마세요."
                         ) | llm).invoke({"data": data_str}).content
@@ -1246,12 +1258,12 @@ if app_mode == "📊 실시간 분석 모드":
                         risk_op = (PromptTemplate.from_template(
                             "당신은 '리스크 거부권 AI'입니다. [차트]: {chart} / [뉴스·공시]: {news} / [수급·재무]: {analyst} / [매크로]: {macro} 의견과 한국장 규칙(거래세·VI·상하한가)을 기준으로 가장 치명적인 함정과 거부권 발동 여부를 2줄로 지적하세요."
                         ) | llm).invoke({"chart": chart_op, "news": news_op, "analyst": analyst_op, "macro": macro_op}).content
-                        
+
                         decision_prompt = PromptTemplate.from_template(
                             "당신은 실전 프랍 트레이딩 데스크의 '최종 투자위원회 AI'입니다.\n"
                             "⚠️ 절대 규칙: 제공되지 않은 미래 수익률이나 근거 없는 목표가를 절대 지어내지 마세요. 반드시 데이터에 적힌 실제 가격(진입가, 목표가, 손절가, 칼손절가), VCP 점수, 수급 일수, 공시 현황, 거래세 비용을 직접 인용하세요.\n\n"
                             "[정량 팩트 데이터]: {data}\n"
-                            "[차트·VCP AI]: {chart}\n[뉴스·공시 AI]: {news}\n[수급·재무 AI]: {analyst}\n[매크로 AI]: {macro}\n[리스크 AI]: {risk}\n\n"
+                            "[차트·VCP AI]: {chart}\n[뉴스·DART 공시 AI]: {news}\n[수급·재무 AI]: {analyst}\n[매크로 AI]: {macro}\n[리스크 AI]: {risk}\n\n"
                             "반드시 아래 5가지 항목으로 명확하게 작성하세요:\n"
                             "0. 🚦 최종 거부권 판정: [✅ 통과(PASS) / ⚠️ 조건부 주의(CAUTION) / 🚫 매수 거부권 발동(VETO)] 중 하나를 첫 줄에 명시하고 핵심 이유 1줄\n"
                             "1. 📌 현재 국면 진단 (VCP·수급·공시 반영 1줄)\n"
@@ -1263,12 +1275,12 @@ if app_mode == "📊 실시간 분석 모드":
                             "data": data_str, "chart": chart_op, "news": news_op,
                             "analyst": analyst_op, "macro": macro_op, "risk": risk_op
                         }).content
-                        
+
                         st.session_state.current_analysis = {
                             "chart_op": chart_op, "news_op": news_op, "analyst_op": analyst_op,
                             "macro_op": macro_op, "risk_op": risk_op, "final_dec": final_dec, "price": current_price
                         }
-                    except Exception as e: 
+                    except Exception as e:
                         st.error(f"오류: {e}")
 
             if "current_analysis" in st.session_state:
@@ -1280,12 +1292,17 @@ if app_mode == "📊 실시간 분석 모드":
                 else:
                     st.warning("⚠️ **AI 조건부 주의(CAUTION)** — 보수적 접근이 필요합니다.")
 
-                with st.expander("🌍 매크로 AI 진단 (금리·환율·지수)"): st.write(res.get("macro_op", "-"))
-                with st.expander("📐 차트·VCP AI 진단 보기"): st.write(res["chart_op"])
-                with st.expander("📰 뉴스·DART 공시 AI 팩트"): st.write(res["news_op"])
-                with st.expander("🏦 수급·펀더멘털 AI 분석"): st.write(res["analyst_op"])
-                with st.expander("⚠️ 리스크 AI 경고 보기"): st.write(res["risk_op"])
-                
+                with st.expander("🌍 매크로 AI 진단 (금리·환율·지수)"):
+                    st.write(res.get("macro_op", "-"))
+                with st.expander("📐 차트·VCP AI 진단 보기"):
+                    st.write(res["chart_op"])
+                with st.expander("📰 뉴스·DART 공시 AI 팩트"):
+                    st.write(res["news_op"])
+                with st.expander("🏦 수급·펀더멘털 AI 분석"):
+                    st.write(res["analyst_op"])
+                with st.expander("⚠️ 리스크 AI 경고 보기"):
+                    st.write(res["risk_op"])
+
                 st.info(res["final_dec"])
                 if st.button("💾 이 매매 계획서 스냅샷 저장하기"):
                     now_str = datetime.now().strftime("%Y.%m.%d %H:%M:%S")
@@ -1372,7 +1389,8 @@ if app_mode == "📊 실시간 분석 모드":
                         "손익": f"목표 {fmt_price(chosen_tp)} / 손절 {fmt_price(chosen_sl)}"
                     })
                     st.success(f"{calc_qty}주 매수 & 자동 익절/손절 예약 완료!")
-                    time.sleep(0.5); st.rerun()
+                    time.sleep(0.5)
+                    st.rerun()
                 else:
                     st.error("모의 예수금이 부족합니다.")
 
@@ -1391,7 +1409,8 @@ if app_mode == "📊 실시간 분석 모드":
                     })
                     port["holdings"][display_name] = {"qty": 0, "avg_price": 0, "tp": 0, "sl": 0, "mode": "-"}
                     st.success(f"전량 매도 완료! (손익: {pnl:+,.0f} {currency_symbol})")
-                    time.sleep(0.5); st.rerun()
+                    time.sleep(0.5)
+                    st.rerun()
                 else:
                     st.warning("보유 중인 수량이 없습니다.")
 
@@ -1407,9 +1426,6 @@ if app_mode == "📊 실시간 분석 모드":
                 with st.expander(f"📜 최근 체결 및 자동 청산 기록 ({len(port['history'])}건)", expanded=False):
                     st.dataframe(pd.DataFrame(port["history"][::-1]), use_container_width=True, hide_index=True)
 
-# ------------------------------------------
-# [화면 E] 오늘의 스윙·VCP 포착 스캐너
-# ------------------------------------------
 elif app_mode == "🎯 오늘의 스윙·VCP 포착 스캐너":
     st.subheader("🎯 오늘의 초록불 · VCP 포착 스캐너 (토큰 0원 · 고속 스캔)")
     st.caption(f"현재 시장 온도계: **{macro_data['badge']}** — 오늘 주도주 중 손익비 초록불 및 VCP(변동성 수축) 60점 이상 후보를 추려냅니다.")
@@ -1531,9 +1547,6 @@ elif app_mode == "🎯 오늘의 스윙·VCP 포착 스캐너":
             if all_list:
                 st.dataframe(pd.DataFrame(all_list[:10])[display_cols], use_container_width=True, hide_index=True)
 
-# ------------------------------------------
-# [화면 F] 종목 뉴스 검색실
-# ------------------------------------------
 elif app_mode == "📰 종목 뉴스 검색실":
     st.subheader("📰 실시간 종목 & 키워드 뉴스 검색실")
     st.caption("원하는 종목명이나 테마 키워드를 입력하면 최신 구글 뉴스 기사를 링크와 함께 모아봅니다.")
@@ -1545,12 +1558,12 @@ elif app_mode == "📰 종목 뉴스 검색실":
     with n_col2:
         st.write("")
         st.write("")
-        search_clicked = st.button("🔍 뉴스 검색", type="primary", use_container_width=True)
+        st.button("🔍 뉴스 검색", type="primary", use_container_width=True)
 
     if news_query:
         with st.spinner(f"'{news_query}' 관련 최신 뉴스를 수집 중입니다..."):
             detailed_news = fetch_detailed_news(f"{news_query} 주가", max_items=15)
-        
+
         if detailed_news:
             st.success(f"총 {len(detailed_news)}건의 최신 기사를 찾았습니다. 제목을 클릭하면 원문으로 이동합니다.")
             for item in detailed_news:
@@ -1560,24 +1573,21 @@ elif app_mode == "📰 종목 뉴스 검색실":
         else:
             st.warning(f"'{news_query}'에 대한 최신 뉴스를 찾지 못했습니다. 다른 키워드로 검색해 보세요.")
 
-# ------------------------------------------
-# [화면 B] 초보자 보조지표 공부방
-# ------------------------------------------
 elif app_mode == "📚 주식 초보 보조지표 공부방":
     st.subheader(f"📚 주식 초보를 위한 {display_name} 보조지표 공부방")
     st.write("어려운 차트 지표, 여기서 쉽게 배우고 직접 눈으로 확인하세요!")
-    
+
     study_col1, study_col2 = st.columns([1.2, 1])
-    
+
     with study_col1:
         target_indicator = st.selectbox("어떤 보조지표를 공부하시겠어요?", [
-            "RSI (과열/침체)", "볼린저 밴드 (변동성)", "MACD (추세 방향)", 
+            "RSI (과열/침체)", "볼린저 밴드 (변동성)", "MACD (추세 방향)",
             "OBV (세력 자금 흐름)", "일목균형표 (구름대 - 프로 지표)", "ATR (변동폭 - 프로 지표)"
         ])
-        
+
         fig_study = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3])
         fig_study.add_trace(go.Candlestick(x=df.index, open=df['Open'], high=df['High'], low=df['Low'], close=df['Close'], name='주가'), row=1, col=1)
-        
+
         if target_indicator == "볼린저 밴드 (변동성)":
             fig_study.add_trace(go.Scatter(x=df.index, y=df['BB_Upper'], mode='lines', line=dict(color='red', dash='dot'), name='상단(저항)'), row=1, col=1)
             fig_study.add_trace(go.Scatter(x=df.index, y=df['BB_Lower'], mode='lines', line=dict(color='blue', dash='dot'), name='하단(지지)'), row=1, col=1)
@@ -1598,7 +1608,7 @@ elif app_mode == "📚 주식 초보 보조지표 공부방":
         elif target_indicator == "ATR (변동폭 - 프로 지표)":
             if 'ATRr_14' in df.columns:
                 fig_study.add_trace(go.Scatter(x=df.index, y=df['ATRr_14'], mode='lines', line=dict(color='black'), name='ATR'), row=2, col=1)
-            
+
         fig_study.update_layout(margin=dict(l=10, r=10, t=10, b=10), height=550, xaxis_rangeslider_visible=False)
         st.plotly_chart(fig_study, use_container_width=True)
 
@@ -1627,25 +1637,22 @@ elif app_mode == "📚 주식 초보 보조지표 공부방":
             st.info("**OBV란?**\n주가가 오를 때의 거래량은 더하고 내릴 때는 빼서 누적한 선입니다. 세력의 매집을 포착합니다.")
             st.success("🟢 **긍정적 신호:** 주가는 떨어지는데 **OBV 선은 버티거나 오를 때** (매집 중)")
 
-# ------------------------------------------
-# [화면 C] 과거 시나리오 복기 및 비교
-# ------------------------------------------
 elif app_mode == "🗓️ 과거 시나리오 복기 및 비교":
     st.subheader("🗓️ 과거 시나리오 복기 및 다중 시점 비교")
     history_data = load_history()
-    
-    if not history_data or len(history_data) < 2: 
+
+    if not history_data or len(history_data) < 2:
         st.write("⚠️ 시나리오를 비교하려면 최소 2개 이상의 스냅샷 기록이 필요합니다. '실시간 분석 모드'에서 저장해 주세요.")
     else:
         st.markdown("### 🔍 과거 시나리오 입체 비교 분석")
         comp_col1, comp_col2 = st.columns(2)
-        
+
         with comp_col1:
             rec1 = st.selectbox("비교 시점 1 선택", list(history_data.keys())[::-1], key="rec1")
             past1 = history_data[rec1]
             st.metric("저장 당시 주가 (시점 1)", f"{past1['price']:,} {currency_symbol}")
             st.text_area("시점 1: AI 최종 의견 및 조건", past1['final_dec'], height=250, disabled=True)
-            
+
         with comp_col2:
             rec2 = st.selectbox("비교 시점 2 선택", list(history_data.keys())[::-1], index=1, key="rec2")
             past2 = history_data[rec2]
@@ -1671,28 +1678,25 @@ elif app_mode == "🗓️ 과거 시나리오 복기 및 비교":
                 except Exception as e:
                     st.error(f"오류: {e}")
 
-# ------------------------------------------
-# [화면 D] 모의투자 트레이딩룸
-# ------------------------------------------
 elif app_mode == "💰 모의투자 트레이딩룸":
     st.subheader(f"💰 {display_name} 모의투자 트레이딩룸")
-    
+
     port = st.session_state.portfolio
     col_w1, col_w2, col_w3 = st.columns(3)
     col_w1.metric("💵 가용 예수금", f"{int(port['cash']):,} 원")
-    
+
     holdings = port['holdings'].get(display_name, {"qty": 0, "avg_price": 0, "tp": 0, "sl": 0, "mode": "-"})
     col_w2.metric("📦 현재 보유 수량", f"{holdings['qty']} 주")
-    
+
     eval_profit = (current_price - holdings['avg_price']) * holdings['qty'] if holdings['qty'] > 0 else 0
     col_w3.metric("📈 평가 손익", f"{eval_profit:,.2f} {currency_symbol}")
 
     if holdings['qty'] > 0 and holdings.get('tp', 0) > 0:
         st.info(f"🎯 **예약된 자동 청산 규칙 ({holdings.get('mode', '-')})**: 익절가 **{fmt_price(holdings['tp'])}** | 손절가 **{fmt_price(holdings['sl'])}**")
-    
+
     st.markdown("---")
     c1, c2 = st.columns([1.5, 1])
-    
+
     with c1:
         st.markdown("### 🛠️ 트레이딩룸 보조지표 차트")
         col_a, col_b = st.columns(2)
@@ -1702,20 +1706,23 @@ elif app_mode == "💰 모의투자 트레이딩룸":
         with col_b:
             trade_rsi = st.checkbox("RSI", value=True, key="t_rsi")
             trade_macd = st.checkbox("MACD", value=False, key="t_macd")
-            
+
         has_sub = trade_rsi or trade_macd
         fig_trade = make_subplots(rows=2 if has_sub else 1, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3] if has_sub else [1.0])
-        
+
         fig_trade.add_trace(go.Candlestick(x=df.index, open=df['Open'], high=df['High'], low=df['Low'], close=df['Close']), row=1, col=1)
-        if trade_ema and 'EMA_20' in df.columns: fig_trade.add_trace(go.Scatter(x=df.index, y=df['EMA_20'], mode='lines', line=dict(color='blue')), row=1, col=1)
+        if trade_ema and 'EMA_20' in df.columns:
+            fig_trade.add_trace(go.Scatter(x=df.index, y=df['EMA_20'], mode='lines', line=dict(color='blue')), row=1, col=1)
         if trade_bb and 'BB_Upper' in df.columns:
             fig_trade.add_trace(go.Scatter(x=df.index, y=df['BB_Upper'], mode='lines', line=dict(color='gray', dash='dot')), row=1, col=1)
             fig_trade.add_trace(go.Scatter(x=df.index, y=df['BB_Lower'], mode='lines', line=dict(color='gray', dash='dot')), row=1, col=1)
-            
+
         if has_sub:
-            if trade_rsi and 'RSI_14' in df.columns: fig_trade.add_trace(go.Scatter(x=df.index, y=df['RSI_14'], mode='lines', line=dict(color='purple')), row=2, col=1)
-            if trade_macd and 'MACD_12_26_9' in df.columns: fig_trade.add_trace(go.Scatter(x=df.index, y=df['MACD_12_26_9'], mode='lines', line=dict(color='teal')), row=2, col=1)
-            
+            if trade_rsi and 'RSI_14' in df.columns:
+                fig_trade.add_trace(go.Scatter(x=df.index, y=df['RSI_14'], mode='lines', line=dict(color='purple')), row=2, col=1)
+            if trade_macd and 'MACD_12_26_9' in df.columns:
+                fig_trade.add_trace(go.Scatter(x=df.index, y=df['MACD_12_26_9'], mode='lines', line=dict(color='teal')), row=2, col=1)
+
         fig_trade.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])], rangeslider_visible=False)
         fig_trade.update_layout(margin=dict(l=10, r=10, t=10, b=10), height=450, showlegend=False)
         st.plotly_chart(fig_trade, use_container_width=True)
@@ -1735,7 +1742,7 @@ elif app_mode == "💰 모의투자 트레이딩룸":
         order_qty = st.number_input("주문 수량 (주)", min_value=1, value=1, step=1)
         total_price = order_qty * current_price
         st.write(f"**예상 체결 금액:** {total_price:,.2f} {currency_symbol}")
-        
+
         btn_col1, btn_col2 = st.columns(2)
         if btn_col1.button("🔴 매수", type="primary"):
             if port['cash'] >= total_price:
@@ -1744,9 +1751,11 @@ elif app_mode == "💰 모의투자 트레이딩룸":
                 new_avg = ((holdings['qty'] * holdings['avg_price']) + total_price) / new_qty
                 port['holdings'][display_name] = {"qty": new_qty, "avg_price": new_avg, "tp": take_profit, "sl": stop_loss, "mode": "트레이딩룸 기본"}
                 st.success(f"{order_qty}주 매수 완료!")
-                time.sleep(0.5); st.rerun()
-            else: st.error("예수금 부족.")
-            
+                time.sleep(0.5)
+                st.rerun()
+            else:
+                st.error("예수금 부족.")
+
         if btn_col2.button("🔵 매도"):
             if holdings['qty'] >= order_qty:
                 port['cash'] += total_price
@@ -1754,8 +1763,10 @@ elif app_mode == "💰 모의투자 트레이딩룸":
                 if port['holdings'][display_name]['qty'] == 0:
                     port['holdings'][display_name] = {"qty": 0, "avg_price": 0, "tp": 0, "sl": 0, "mode": "-"}
                 st.success(f"{order_qty}주 매도 완료!")
-                time.sleep(0.5); st.rerun()
-            else: st.error("수량 부족.")
+                time.sleep(0.5)
+                st.rerun()
+            else:
+                st.error("수량 부족.")
 
     if port["history"]:
         st.markdown("---")
@@ -1774,7 +1785,7 @@ if user_q:
     with st.spinner("답변을 준비 중입니다..."):
         try:
             llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
-            current_context = market_data if 'market_data' in locals() else "스캐너 모드 실행 중" 
+            current_context = market_data if 'market_data' in locals() else "스캐너 모드 실행 중"
             qa_prompt = PromptTemplate.from_template("투자 비서입니다. 없는 숫자는 지어내지 말고 제공된 팩트 데이터만 근거로 답하세요. 사용자 질문: '{question}'\n팩트 데이터: {data}")
             answer = (qa_prompt | llm).invoke({"question": user_q, "data": current_context}).content
             st.chat_message("assistant").write(answer)
