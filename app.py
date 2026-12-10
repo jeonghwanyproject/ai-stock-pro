@@ -7,6 +7,8 @@ import re
 import os
 import time
 import urllib.parse
+import zipfile
+import io
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
@@ -134,6 +136,11 @@ def add_technical_indicators(df_in):
     loss = (-delta.clip(upper=0)).rolling(window=14).mean()
     d['RSI_14'] = 100 - (100 / (1 + (gain / loss.replace(0, 1e-9))))
 
+    low14 = low.rolling(window=14).min()
+    high14 = high.rolling(window=14).max()
+    d['STOCHk_14_3_3'] = ((close - low14) / (high14 - low14).replace(0, 1e-9)) * 100
+    d['STOCHd_14_3_3'] = d['STOCHk_14_3_3'].rolling(window=3).mean()
+
     direction = close.diff().apply(lambda x: 1.0 if x > 0 else (-1.0 if x < 0 else 0.0))
     d['OBV'] = (direction * vol).cumsum()
 
@@ -230,7 +237,6 @@ def fetch_krx_investor_flow(yf_symbol):
 @st.cache_data(ttl=86400)
 def get_dart_corp_map(dart_key):
     try:
-        import zipfile, io
         url = f"https://opendart.fss.or.kr/api/corpCode.xml?crtfc_key={dart_key}"
         resp = requests.get(url, timeout=15)
         with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
@@ -335,14 +341,14 @@ def fetch_realtime_news(query):
         
         headlines = []
         for item in items[:5]:
-            title = item.find('title').text
+            title = item.find('title').text or ""
             clean_title = re.sub(r' - .*$', '', title)
             headlines.append(f"• {clean_title}")
         return headlines if headlines else ["당일 수집된 최신 뉴스가 없습니다."]
     except Exception:
         return ["실시간 뉴스 수집 지연"]
 
-def fetch_detailed_news(query, max_items=12):
+def fetch_detailed_news(query, max_items=15):
     try:
         encoded_query = urllib.parse.quote(query)
         rss_url = f"https://news.google.com/rss/search?q={encoded_query}&hl=ko&gl=KR&ceid=KR:ko"
@@ -534,6 +540,8 @@ if 'favorites' not in st.session_state:
     st.session_state.favorites = ["삼성전자", "엔비디아 (NVDA)", "테슬라 (TSLA)"]
 if 'current_search' not in st.session_state:
     st.session_state.current_search = "삼성전자"
+if 'chart_scenario' not in st.session_state:
+    st.session_state.chart_scenario = "기본"
 
 st.sidebar.header("📂 메뉴 선택")
 menu_idx = MENU_LIST.index(st.session_state.app_mode) if st.session_state.app_mode in MENU_LIST else 0
@@ -555,6 +563,7 @@ fav_cols = st.sidebar.columns(3)
 for i, fav in enumerate(st.session_state.favorites):
     if fav_cols[i % 3].button(fav.split()[0], key=f"fav_{fav}"): 
         st.session_state.current_search = fav
+        st.session_state.chart_scenario = "기본"
         if "current_analysis" in st.session_state:
             del st.session_state.current_analysis
         st.rerun()
@@ -567,6 +576,7 @@ selected_name = st.sidebar.selectbox("종목명 검색", list(popular_stocks.key
 
 if selected_name != st.session_state.current_search:
     st.session_state.current_search = selected_name
+    st.session_state.chart_scenario = "기본"
     if "current_analysis" in st.session_state:
         del st.session_state.current_analysis
     st.rerun()
@@ -1005,8 +1015,9 @@ if app_mode == "📊 실시간 분석 모드":
                 use_macd = st.checkbox("MACD (하단)", value=False)
                 use_obv = st.checkbox("OBV (하단)", value=False)
                 use_atr = st.checkbox("ATR (하단)", value=False)
+                use_stoch = st.checkbox("스토캐스틱 (하단)", value=False)
         
-        has_sub_indicator = use_rsi or use_macd or use_obv or use_atr
+        has_sub_indicator = use_rsi or use_macd or use_obv or use_atr or use_stoch
         num_rows = 3 if has_sub_indicator else 2
         row_heights = [0.65, 0.13, 0.22] if has_sub_indicator else [0.8, 0.2]
 
@@ -1014,10 +1025,12 @@ if app_mode == "📊 실시간 분석 모드":
         fig.add_trace(go.Candlestick(x=df.index, open=df['Open'], high=df['High'], low=df['Low'], close=df['Close'], name='주가'), row=1, col=1)
         
         if use_bb and 'BB_Upper' in df.columns:
-            fig.add_trace(go.Scatter(x=df.index, y=df['BB_Upper'], mode='lines', line=dict(color='gray', width=1, dash='dot')), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=df['BB_Lower'], mode='lines', line=dict(color='gray', width=1, dash='dot')), row=1, col=1)
-        if use_ema and 'EMA_20' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['EMA_20'], mode='lines', line=dict(color='blue', width=1.5)), row=1, col=1)
-        if use_vwap and 'VWAP' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['VWAP'], mode='lines', line=dict(color='orange', width=1.5)), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=df['BB_Upper'], mode='lines', line=dict(color='gray', width=1, dash='dot'), name='볼린저 상단'), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=df['BB_Lower'], mode='lines', line=dict(color='gray', width=1, dash='dot'), name='볼린저 하단'), row=1, col=1)
+        if use_ema and 'EMA_20' in df.columns:
+            fig.add_trace(go.Scatter(x=df.index, y=df['EMA_20'], mode='lines', line=dict(color='blue', width=1.5), name='EMA 20'), row=1, col=1)
+        if use_vwap and 'VWAP' in df.columns:
+            fig.add_trace(go.Scatter(x=df.index, y=df['VWAP'], mode='lines', line=dict(color='orange', width=1.5), name='VWAP'), row=1, col=1)
 
         if use_ichimoku and 'ISA_9' in df.columns and 'ISB_26' in df.columns:
             fig.add_trace(go.Scatter(x=df.index, y=df['ISA_9'], mode='lines', line=dict(width=0), showlegend=False), row=1, col=1)
@@ -1050,15 +1063,24 @@ if app_mode == "📊 실시간 분석 모드":
                 annotation_position="bottom right", annotation_font_color="#C2410C", row=1, col=1
             )
 
+        active_scen = st.session_state.chart_scenario
+        if active_scen == "상승":
+            fig.add_hrect(y0=current_price, y1=take_profit, fillcolor="green", opacity=0.14, layer="below", annotation_text="상승 시나리오 구간", annotation_position="top left", row=1, col=1)
+        elif active_scen == "하락":
+            fig.add_hrect(y0=stop_loss, y1=current_price, fillcolor="red", opacity=0.14, layer="below", annotation_text="하락 시나리오 구간", annotation_position="bottom left", row=1, col=1)
+        elif active_scen == "횡보":
+            fig.add_hrect(y0=current_price * 0.985, y1=current_price * 1.015, fillcolor="gray", opacity=0.16, layer="below", annotation_text="횡보 박스권", annotation_position="top left", row=1, col=1)
+
         vol_col = 'Volume' if 'Volume' in df.columns else df.columns[4]
         colors = ['red' if row['Close'] < row['Open'] else 'green' for index, row in df.iterrows()]
-        fig.add_trace(go.Bar(x=df.index, y=df[vol_col], marker_color=colors), row=2, col=1)
+        fig.add_trace(go.Bar(x=df.index, y=df[vol_col], marker_color=colors, name='거래량'), row=2, col=1)
 
         if has_sub_indicator:
             if use_rsi and 'RSI_14' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['RSI_14'], mode='lines', line=dict(color='purple', width=1.5), name='RSI'), row=3, col=1)
             if use_macd and 'MACD_12_26_9' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['MACD_12_26_9'], mode='lines', line=dict(color='teal', width=1.5), name='MACD'), row=3, col=1)
             if use_obv and 'OBV' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['OBV'], mode='lines', line=dict(color='brown', width=1.5), name='OBV'), row=3, col=1)
             if use_atr and 'ATRr_14' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['ATRr_14'], mode='lines', line=dict(color='black', width=1.5), name='ATR'), row=3, col=1)
+            if use_stoch and 'STOCHk_14_3_3' in df.columns: fig.add_trace(go.Scatter(x=df.index, y=df['STOCHk_14_3_3'], mode='lines', line=dict(color='darkgreen', width=1.5), name='Stoch %K'), row=3, col=1)
 
         fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])], rangeslider_visible=False)
         fig.update_layout(margin=dict(l=5, r=5, t=10, b=5), height=660 if has_sub_indicator else 560, showlegend=False)
@@ -1129,6 +1151,15 @@ if app_mode == "📊 실시간 분석 모드":
             atr_pct = (atr_val / current_price) * 100 if current_price > 0 else 0
             explanations.append(f"⚡ **ATR 변동성 ({fmt_price(atr_val)} / 약 {atr_pct:.1f}%):** 하루 평균 이 정도 폭으로 주가가 흔들립니다. 손절선을 잡을 때 최소 이 폭의 1.5배 이상 여유를 두는 것이 안전합니다.")
 
+        if use_stoch and 'STOCHk_14_3_3' in df.columns and pd.notna(latest['STOCHk_14_3_3']):
+            sk = float(latest['STOCHk_14_3_3'])
+            if sk >= 80:
+                explanations.append(f"📶 **스토캐스틱 ({sk:.1f}):** 단기 과열권(80 이상)입니다. 단기 눌림목 가능성을 염두에 두세요.")
+            elif sk <= 20:
+                explanations.append(f"📶 **스토캐스틱 ({sk:.1f}):** 단기 침체권(20 이하)입니다. 반등 시그널 발생 여부를 주목하세요.")
+            else:
+                explanations.append(f"📶 **스토캐스틱 ({sk:.1f}):** 중립 구간(20~80)에서 방향을 잡고 있습니다.")
+
         if explanations:
             for exp in explanations:
                 st.info(exp)
@@ -1188,6 +1219,10 @@ if app_mode == "📊 실시간 분석 모드":
                 for line in score_receipt:
                     st.caption(f"• {line}")
 
+            with st.expander("📑 재무제표(펀더멘털) 요약", expanded=False):
+                for fk, fv in financial_data.items():
+                    st.caption(f"• {fk}: {fv}")
+
             st.markdown("---")
             st.markdown("**🔥 위험을 감수하고 들어가고 싶다면?**")
             half_profit = current_price + ((take_profit - current_price) * 0.5)
@@ -1205,19 +1240,20 @@ if app_mode == "📊 실시간 분석 모드":
                     try:
                         llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.2)
 
-                        # [1단계] 토큰 절감용 압축 팩트팩 생성
+                        hist_str = f"{hist_stats['win_rate']}%/평균{hist_stats['avg_ret']:+.2f}%({hist_stats['total']}회)" if hist_stats else "없음"
+                        dart_items_str = ", ".join(dart_info['items'][:3]) if dart_info['items'] else "없음"
+                        news_short_str = "; ".join(news_list[:3])
+
                         compact_fact = (
                             f"종목={display_name} | 현재가={fmt_price(current_price)} | 신호={signal_status}({selected_style}) | "
                             f"추세={quant_score}점 | VCP={vcp_data['total']}점({vcp_data['detail']}) | "
                             f"RSI={rsi_val:.1f}, MACD={'골든' if macd_val>macd_sig else '데드'}, 20선={'상회' if current_price>ema_20 else '하회'}, 5봉={ret_5d:+.2f}%, 거래량={vol_ratio_now:.0f}% | "
-                            f"수급={krx_flow['summary']} | DART={dart_info['summary']}({', '.join(dart_info['items'][:3]) if dart_info['items'] else '없음'}) | "
+                            f"수급={krx_flow['summary']} | DART={dart_info['summary']}({dart_items_str}) | "
                             f"매크로={macro_data['badge']}({macro_data['desc']}) | "
                             f"상한목표={fmt_price(take_profit)}(+{reward_pct}%) | 하한손절={fmt_price(stop_loss)}(-{risk_pct}%) | 칼손절={fmt_price(tight_stop)}(-{tight_risk_pct}%) | 손익비={actual_rr}배 | "
-                            f"과거5일통계={f\"{hist_stats['win_rate']}%/평균{hist_stats['avg_ret']:+.2f}%({hist_stats['total']}회)\" if hist_stats else '없음'} | "
-                            f"규칙={market_rules_note} | 뉴스={'; '.join(news_list[:3])}"
+                            f"과거5일통계={hist_str} | 규칙={market_rules_note} | 뉴스={news_short_str}"
                         )
 
-                        # [2단계] 강세(Bull) vs 약세(Bear) 1라운드 맞짱 (각 2~3줄 제한)
                         bull_op = (PromptTemplate.from_template(
                             "당신은 '강세(Bull) AI'입니다. 제공된 팩트팩만 근거로 진입 찬성 논거(VCP 수축, 수급 유입, 추세/목표가)를 2~3줄로 날카롭게 제시하세요. 없는 숫자는 금지합니다.\n팩트: {fact}"
                         ) | llm).invoke({"fact": compact_fact}).content
@@ -1226,7 +1262,6 @@ if app_mode == "📊 실시간 분석 모드":
                             "당신은 자동매매 계좌를 지키는 '약세(Bear) 깐깐 반박 AI'입니다. 강세 주장을 반박하고, VCP 60점 미달·수급 약화·악재 공시·매크로 부담·한국장 거래세/손익비 함정을 짚어 2~3줄로 반박하세요.\n팩트: {fact}\n강세주장: {bull}"
                         ) | llm).invoke({"fact": compact_fact, "bull": bull_op}).content
 
-                        # [3단계] 최종 위원회 자동매매 기준 판정 (1회 호출)
                         judge_prompt = PromptTemplate.from_template(
                             "당신은 자동매매 규칙을 감시하는 '최종 심사 AI'입니다. 낙관론을 배제하고 제공된 팩트팩 숫자를 그대로 인용해 아래 5줄로만 답하세요.\n"
                             "팩트: {fact}\n강세: {bull}\n약세: {bear}\n\n"
@@ -1255,6 +1290,17 @@ if app_mode == "📊 실시간 분석 모드":
                     st.success("✅ **자동매매 심사 통과(PASS)** — 기준 조건 충족")
                 else:
                     st.warning("⚠️ **자동매매 조건부(CAUTION)** — 보수적 상·하한선 적용 필요")
+
+                sc_col1, sc_col2, sc_col3 = st.columns(3)
+                if sc_col1.button("📈 상승 구간 표시"):
+                    st.session_state.chart_scenario = "상승"
+                    st.rerun()
+                if sc_col2.button("⚖️ 횡보 구간 표시"):
+                    st.session_state.chart_scenario = "횡보"
+                    st.rerun()
+                if sc_col3.button("📉 하락 구간 표시"):
+                    st.session_state.chart_scenario = "하락"
+                    st.rerun()
 
                 with st.expander("🐂 강세(Bull) AI 주장 보기", expanded=True):
                     st.write(res.get("bull_op", "-"))
@@ -1547,7 +1593,8 @@ elif app_mode == "📚 주식 초보 보조지표 공부방":
     with study_col1:
         target_indicator = st.selectbox("어떤 보조지표를 공부하시겠어요?", [
             "RSI (과열/침체)", "볼린저 밴드 (변동성)", "MACD (추세 방향)", 
-            "OBV (세력 자금 흐름)", "일목균형표 (구름대 - 프로 지표)", "ATR (변동폭 - 프로 지표)"
+            "OBV (세력 자금 흐름)", "일목균형표 (구름대 - 프로 지표)", "ATR (변동폭 - 프로 지표)",
+            "스토캐스틱 (단기 과열/침체)"
         ])
         
         fig_study = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3])
@@ -1573,6 +1620,11 @@ elif app_mode == "📚 주식 초보 보조지표 공부방":
         elif target_indicator == "ATR (변동폭 - 프로 지표)":
             if 'ATRr_14' in df.columns:
                 fig_study.add_trace(go.Scatter(x=df.index, y=df['ATRr_14'], mode='lines', line=dict(color='black'), name='ATR'), row=2, col=1)
+        elif target_indicator == "스토캐스틱 (단기 과열/침체)":
+            if 'STOCHk_14_3_3' in df.columns:
+                fig_study.add_trace(go.Scatter(x=df.index, y=df['STOCHk_14_3_3'], mode='lines', line=dict(color='darkgreen'), name='Stoch %K'), row=2, col=1)
+                fig_study.add_hline(y=80, line_dash="dash", line_color="red", row=2, col=1)
+                fig_study.add_hline(y=20, line_dash="dash", line_color="blue", row=2, col=1)
             
         fig_study.update_layout(margin=dict(l=10, r=10, t=10, b=10), height=550, xaxis_rangeslider_visible=False)
         st.plotly_chart(fig_study, use_container_width=True)
@@ -1601,6 +1653,10 @@ elif app_mode == "📚 주식 초보 보조지표 공부방":
         elif target_indicator == "OBV (세력 자금 흐름)":
             st.info("**OBV란?**\n주가가 오를 때의 거래량은 더하고 내릴 때는 빼서 누적한 선입니다. 세력의 매집을 포착합니다.")
             st.success("🟢 **긍정적 신호:** 주가는 떨어지는데 **OBV 선은 버티거나 오를 때** (매집 중)")
+        elif target_indicator == "스토캐스틱 (단기 과열/침체)":
+            st.info("**스토캐스틱이란?**\n최근 N일간의 최고가와 최저가 범위 중 현재 주가가 어느 위치에 있는지 백분율로 나타냅니다.")
+            st.success("🟢 **매수 시점:** **20 이하** 침체권에서 고개를 들 때")
+            st.error("🔴 **매도 시점:** **80 이상** 과열권에서 꺾일 때")
 
 # ------------------------------------------
 # [화면 C] 과거 시나리오 복기 및 비교
@@ -1609,8 +1665,17 @@ elif app_mode == "🗓️ 과거 시나리오 복기 및 비교":
     st.subheader("🗓️ 과거 시나리오 복기 및 다중 시점 비교")
     history_data = load_history()
     
-    if not history_data or len(history_data) < 2: 
-        st.write("⚠️ 시나리오를 비교하려면 최소 2개 이상의 스냅샷 기록이 필요합니다. '실시간 분석 모드'에서 저장해 주세요.")
+    if not history_data:
+        st.write("⚠️ 아직 저장된 스냅샷이 없습니다. '실시간 분석 모드'에서 강세 vs 약세 토론 후 저장해 주세요.")
+    elif len(history_data) == 1:
+        only_key = list(history_data.keys())[0]
+        past = history_data[only_key]
+        diff_pct = ((current_price - past['price']) / past['price']) * 100 if past['price'] > 0 else 0
+        st.info("💡 현재 저장된 기록이 1개입니다. 2개 이상 저장하면 두 시점 간 입체 비교도 활성화됩니다.")
+        c_m1, c_m2 = st.columns(2)
+        c_m1.metric(f"저장 당시 주가 ({only_key})", f"{past['price']:,} {currency_symbol}")
+        c_m2.metric("현재 주가", f"{current_price:,} {currency_symbol}", f"{diff_pct:+.2f}%")
+        st.text_area("저장된 계획서", past['final_dec'], height=220, disabled=True)
     else:
         st.markdown("### 🔍 과거 시나리오 입체 비교 분석")
         comp_col1, comp_col2 = st.columns(2)
@@ -1737,9 +1802,9 @@ elif app_mode == "💰 모의투자 트레이딩룸":
         st.markdown("### 📜 전체 모의투자 체결 및 자동 청산 기록")
         st.dataframe(pd.DataFrame(port["history"][::-1]), use_container_width=True, hide_index=True)
 
-# ==========================================
-# 7. 실시간 주주총회 Q&A 챗봇
-# ==========================================
+# ------------------------------------------
+# [화면 7] 실시간 주주총회 Q&A 챗봇
+# ------------------------------------------
 st.markdown("---")
 st.markdown("### 💬 무엇이든 물어보세요 (실시간 주주총회 챗봇)")
 
