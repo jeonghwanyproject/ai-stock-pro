@@ -176,15 +176,59 @@ def calc_consecutive_days(series_vals):
 
 @st.cache_data(ttl=1800)
 def fetch_krx_investor_flow(yf_symbol):
-    """추가 패키지 없이 BeautifulSoup으로 네이버 금융 외인·기관 수급 직통 수집"""
+    """한국 종목(.KS/.KQ)의 최근 외국인·기관 수급 조회"""
     if not yf_symbol.endswith(('.KS', '.KQ')):
         return {"is_kr": False, "summary": "미국 주식 (KRX 수급 해당 없음)", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
 
     clean_code = yf_symbol.split('.')[0]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        "Referer": f"https://m.stock.naver.com/domestic/stock/{clean_code}/total"
+    }
+
+    # 1차: 네이버 모바일/주식 API 시도
+    try:
+        api_url = f"https://m.stock.naver.com/api/stock/{clean_code}/trend"
+        resp = requests.get(api_url, headers=headers, timeout=6)
+        if resp.status_code == 200:
+            data = resp.json()
+            rows = data if isinstance(data, list) else data.get("trend") or data.get("items") or []
+            if len(rows) >= 3:
+                rows = rows[:10][::-1]
+                f_vals, i_vals, v_vals = [], [], []
+                for r in rows:
+                    f_raw = str(r.get("foreignerPureBuyQuant") or r.get("frgnPureBuyQuant") or "0").replace(",", "").replace("+", "")
+                    i_raw = str(r.get("organPureBuyQuant") or r.get("instPureBuyQuant") or "0").replace(",", "").replace("+", "")
+                    v_raw = str(r.get("accumulatedTradingVolume") or r.get("tradingVolume") or r.get("vol") or "0").replace(",", "")
+                    f_vals.append(float(f_raw or 0))
+                    i_vals.append(float(i_raw or 0))
+                    v_vals.append(float(v_raw or 0))
+
+                f_streak = calc_consecutive_days(f_vals)
+                i_streak = calc_consecutive_days(i_vals)
+                co_buy_days = sum(1 for f, i in zip(f_vals[-5:], i_vals[-5:]) if f > 0 and i > 0)
+                net_vol_5d = sum(f_vals[-5:]) + sum(i_vals[-5:])
+                tot_vol_5d = sum(v_vals[-5:])
+                intensity = round((net_vol_5d / tot_vol_5d) * 100, 2) if tot_vol_5d > 0 else 0.0
+
+                summary = (
+                    f"외국인 {f_streak}, 기관 {i_streak} · "
+                    f"최근 5일 동반 순매수 {co_buy_days}일 · "
+                    f"거래량 대비 순매수 강도 {intensity:+.2f}%"
+                )
+                return {
+                    "is_kr": True, "summary": summary,
+                    "foreign_streak": f_streak, "inst_streak": i_streak,
+                    "co_buy_days": co_buy_days, "intensity": intensity
+                }
+    except Exception:
+        pass
+
+    # 2차: 기존 네이버 PC 페이지 파싱 백업
     try:
         url = f"https://finance.naver.com/item/frgn.naver?code={clean_code}"
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-        resp = requests.get(url, headers=headers, timeout=6)
+        pc_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        resp = requests.get(url, headers=pc_headers, timeout=6)
         soup = BeautifulSoup(resp.content.decode('euc-kr', 'replace'), 'html.parser')
 
         rows_data = []
@@ -202,7 +246,7 @@ def fetch_krx_investor_flow(yf_symbol):
                 break
 
         if len(rows_data) < 3:
-            return {"is_kr": True, "summary": "수급 데이터 일시 지연", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+            return {"is_kr": True, "summary": f"수급 행 부족({len(rows_data)}일) - HTTP {resp.status_code}", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
 
         rows_data = rows_data[::-1]
         v_vals = [r[1] for r in rows_data]
@@ -212,7 +256,6 @@ def fetch_krx_investor_flow(yf_symbol):
         f_streak = calc_consecutive_days(f_vals)
         i_streak = calc_consecutive_days(i_vals)
         co_buy_days = sum(1 for f, i in zip(f_vals[-5:], i_vals[-5:]) if f > 0 and i > 0)
-
         net_vol_5d = sum(f_vals[-5:]) + sum(i_vals[-5:])
         tot_vol_5d = sum(v_vals[-5:])
         intensity = round((net_vol_5d / tot_vol_5d) * 100, 2) if tot_vol_5d > 0 else 0.0
@@ -228,27 +271,8 @@ def fetch_krx_investor_flow(yf_symbol):
             "co_buy_days": co_buy_days, "intensity": intensity
         }
     except Exception as e:
-        return {"is_kr": True, "summary": f"수급 조회 지연 ({type(e).__name__})", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
-
-@st.cache_data(ttl=86400)
-def get_dart_corp_map(dart_key):
-    """DART 공식 API에서 전체 종목코드(6자리) -> 고유번호(8자리) 매핑표 다운로드 (1일 캐싱)"""
-    try:
-        url = f"https://opendart.fss.or.kr/api/corpCode.xml?crtfc_key={dart_key}"
-        resp = requests.get(url, timeout=15)
-        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-            xml_bytes = zf.read('CORPCODE.xml')
-        root = ET.fromstring(xml_bytes)
-        mapping = {}
-        for item in root.findall('list'):
-            sc = (item.findtext('stock_code') or '').strip()
-            cc = (item.findtext('corp_code') or '').strip()
-            if sc and cc:
-                mapping[sc] = cc
-        return mapping
-    except Exception:
-        return {}
-
+        return {"is_kr": True, "summary": f"수급 조회 지연 ({type(e).__name__}: {e})", "foreign_streak": "-", "inst_streak": "-", "co_buy_days": 0, "intensity": 0.0}
+    
 @st.cache_data(ttl=1800)
 def fetch_dart_disclosures(yf_symbol):
     """OpenDartReader 없이 DART 공식 REST API 직통 호출"""
