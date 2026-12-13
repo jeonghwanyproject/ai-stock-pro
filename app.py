@@ -1,3 +1,4 @@
+from __future__ import annotations
 import streamlit as st
 import yfinance as yf
 import FinanceDataReader as fdr
@@ -18,6 +19,12 @@ from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import PromptTemplate
 import pandas as pd
+import csv
+import math
+from abc import ABC, abstractmethod
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 # ==========================================
 # 0. 초기 설정 및 API 키 로드
@@ -31,14 +38,1225 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.3]")
+st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.4.2 · 안전장치]")
+
+
+# ╔══════════════════════════════════════════════════════════════════════╗
+# ║ v2.4.1 안전장치 (원래 bot_v2/ 폴더와 app_safety.py 였던 코드를 이 파일에 합침) ║
+# ║ 규칙 숫자를 바꾸려면 아래 "class C" 안의 값만 고치면 됩니다.              ║
+# ╚══════════════════════════════════════════════════════════════════════╝
+
+# ───────────── 설정 (모든 규칙 숫자) ─────────────
+class C:
+    # ───────────── 감시 종목 (yfinance 코드 → 이름) ─────────────
+    WATCHLIST = {
+        "005930.KS": "삼성전자",
+        "000660.KS": "SK하이닉스",
+        "035420.KS": "NAVER",
+        "005380.KS": "현대차",
+        "068270.KS": "셀트리온",
+    }
+    MARKET_INDEX = "^KS11"          # 시장 필터 기준 지수 (KOSPI). 코스닥 위주면 "^KQ11"
+
+    # ───────────── 계좌 · 비용 (한국 시장) ─────────────
+    START_CASH = 10_000_000          # 모의 시작 자금 (원)
+    FEE = 0.00015                    # 매매 수수료 편도 0.015% (증권사마다 다름, 토스 이벤트 요율 확인)
+    SELL_TAX = 0.0020                # 매도 세금: 2026년 코스피 거래세 0.05% + 농특세 0.15% = 0.20%, 코스닥 0.20%
+    SLIPPAGE = 0.001                 # 체결 미끄러짐 가정 0.1%
+    PRICE_LIMIT = 0.30               # 상하한가 ±30%
+    LIMIT_UP_BUFFER = 0.29           # 전일 대비 +29% 이상이면 상한가 근처로 보고 매수 금지
+
+    # ───────────── ① 서킷브레이커 (계좌 단위 손실 제한) ─────────────
+    DAILY_LOSS_LIMIT = -0.02         # 오늘 시작 자산 대비 -2%
+    WEEKLY_LOSS_LIMIT = -0.05        # 이번 주 시작 자산 대비 -5%
+    MONTHLY_LOSS_LIMIT = -0.08       # 이번 달 시작 자산 대비 -8%
+    LOSING_STREAK = 2                # 연속 손실 거래 수
+    STREAK_COOLDOWN_HOURS = 24       # 연속 손실 후 신규 진입 쉬는 시간
+
+    # ───────────── ② 주문 전 게이트 ─────────────
+    MAX_WEIGHT = 0.20                # 종목당 최대 비중 20%
+    MIN_CASH_RATIO = 0.20            # 현금 20% 의무 보유
+    MAX_CHASE_ABOVE_PIVOT = 0.02     # 피벗(돌파 기준가) 위 2% 넘으면 추격 금지
+    MIN_REWARD_RISK = 2.0            # 목표가까지 손익비 최소 2R
+    MAX_ORDER_KRW = 3_000_000        # 1회 주문 한도 (원). 실계좌 연결 초기엔 더 낮추길 권장
+    ORDER_LOCK_MINUTES = 30          # 같은 종목 주문 후 잠금 시간 (중복 주문 방지)
+    REENTRY_COOLDOWN_DAYS = 5        # 손절한 종목은 5일간 재진입 금지 (복수 매매 방지)
+    STALE_DATA_DAYS = 4              # 마지막 시세가 이 일수보다 오래되면 데이터 불완전
+
+    # ───────────── ③ 포지션 사이저 ─────────────
+    RISK_PER_TRADE = 0.005           # 거래당 계좌의 0.5%만 위험에 노출
+    MAX_OPEN_RISK = 0.06             # 모든 보유 종목 손절 시 합계 손실 상한 6%
+    ATR_PERIOD = 14
+    ATR_STOP_MULT = 2.0              # 손절 = 진입가 - 2×ATR
+    MIN_STOP_PCT = 0.03              # 손절폭 최소 3% (너무 촘촘하면 잡음에 털림)
+    MAX_STOP_PCT = 0.08              # 손절폭이 8%를 넘는 종목은 진입하지 않음
+
+    # ───────────── ④ 청산 매니저 ─────────────
+    HARD_STOP_PCT = 0.08             # 칼손절: 장중 저가가 진입가 -8%에 닿으면 즉시 정리
+    TARGET1_R = 2.0                  # 1차 목표 = 진입가 + 2R
+    TARGET1_SELL_FRACTION = 0.5      # 1차 목표에서 절반 매도, 손절선은 본전으로
+    TRAIL_ATR_MULT = 2.5             # 1차 목표 이후 트레일링 스탑 = 최고 종가 - 2.5×ATR
+    TIMEOUT_DAYS = 3                 # 3거래일 동안
+    TIMEOUT_MIN_R = 0.5              # 최고 종가가 +0.5R에도 못 가면 미반응으로 정리
+
+    # ───────────── ⑤ 시장 필터 (위험 점수 0~100) ─────────────
+    DIST_DAY_LOOKBACK = 25           # 최근 25거래일
+    DIST_DAY_DROP = -0.002           # 지수 -0.2% 이상 하락 + 거래량 증가 = 분배일
+    # 점수 구간 → (국면 이름, 신규 매수 위험 배수)
+    REGIME_ZONES = [
+        (25, "GREEN", 1.0),          # 0~25: 정상
+        (45, "YELLOW", 0.75),        # 26~45: 주의, 위험 75%로 축소
+        (65, "ORANGE", 0.5),         # 46~65: 경계, 50%로 축소 + 사람 검토 필요
+        (100, "RED", 0.0),           # 66~100: 신규 매수 중단 + 보유 종목 청산 검토
+    ]
+
+    # ───────────── 신호 · AI ─────────────
+    PIVOT_LOOKBACK = 20              # 피벗 = 직전 20일 최고가
+    USE_AI_DEFAULT = False
+    CLAUDE_MODEL = "claude-opus-5-5"
+
+    # ───────────── 파일 위치 ─────────────
+    DATA_DIR = Path(__file__).resolve().parent / "data"
+    PAPER_ACCOUNT_FILE = DATA_DIR / "paper_account.json"   # 모의 계좌 (현금·보유)
+    STATE_FILE = DATA_DIR / "bot_state.json"               # 봇 상태 (손절선·스냅샷·잠금)
+    TRADES_FILE = DATA_DIR / "trades.csv"                  # 체결 기록
+    SIGNALS_FILE = DATA_DIR / "signals.csv"                # 신호 사후 기록 (채택·거절 모두)
+    RUN_LOCK_FILE = DATA_DIR / "run.lock"                  # 동시 실행 방지
+
+
+# ───────────── 브로커 (모의 계좌 · 토스증권 자리) · 호가 단위 ─────────────
+# ───────────────────── 한국 시장 유틸 ─────────────────────
+def tick_size(price: float) -> int:
+    """KRX 호가 단위 (2023년 개편 기준, 코스피·코스닥 공통)."""
+    for limit, tick in ((2_000, 1), (5_000, 5), (20_000, 10), (50_000, 50),
+                        (200_000, 100), (500_000, 500)):
+        if price < limit:
+            return tick
+    return 1_000
+
+
+def round_to_tick(price: float, up: bool = False) -> float:
+    t = tick_size(price)
+    return float((math.ceil if up else math.floor)(price / t) * t)
+
+
+def to_krx_code(ticker: str) -> str:
+    """'005930.KS' → '005930'. 토스 API가 다른 형식(예: 'A005930')을 쓰면 여기만 고치면 됩니다."""
+    return ticker.split(".")[0]
+
+
+# ───────────────────── 공통 자료형 ─────────────────────
+@dataclass
+class Position:
+    qty: int
+    avg_price: float
+
+
+@dataclass
+class OrderRequest:
+    ticker: str
+    side: str            # "BUY" | "SELL"
+    qty: int
+    price: float         # 지정가 기준가 (모의에서는 이 가격 ± 슬리피지로 체결)
+    memo: str = ""
+
+
+@dataclass
+class OrderResult:
+    ok: bool
+    filled_qty: int = 0
+    fill_price: float = 0.0
+    cost: float = 0.0     # 수수료 + 세금 (원)
+    message: str = ""
+    order_id: str = ""
+
+
+class Broker(ABC):
+    """증권사 공통 인터페이스. 새 증권사를 붙일 때 이 6개만 구현하면 됩니다."""
+    name = "base"
+
+    @abstractmethod
+    def get_cash(self) -> float: ...
+
+    @abstractmethod
+    def get_positions(self) -> dict[str, Position]: ...
+
+    @abstractmethod
+    def get_open_orders(self) -> list[dict]:
+        """미체결 주문 목록. 각 항목에 최소 'ticker' 키. 중복 주문 잠금에 사용."""
+
+    @abstractmethod
+    def place_order(self, order: OrderRequest) -> OrderResult: ...
+
+    def equity(self, prices: dict[str, float]) -> float:
+        pos = self.get_positions()
+        return self.get_cash() + sum(p.qty * prices.get(t, p.avg_price) for t, p in pos.items())
+
+    def save(self) -> None:
+        """상태를 저장할 필요가 있는 브로커만 구현 (모의 계좌)."""
+
+
+# ───────────────────── 모의 계좌 ─────────────────────
+@dataclass
+class PaperBroker(Broker):
+    cash: float = C.START_CASH
+    positions: dict = field(default_factory=dict)    # ticker -> {"qty", "avg_price"}
+    persist: bool = True                              # 백테스트에서는 False
+    name: str = "paper"
+    log_trades: bool = True
+    now: datetime | None = None                       # 백테스트용 가상 시각
+
+    @classmethod
+    def load(cls) -> "PaperBroker":
+        if C.PAPER_ACCOUNT_FILE.exists():
+            d = json.loads(C.PAPER_ACCOUNT_FILE.read_text(encoding="utf-8"))
+            return cls(cash=d["cash"], positions=d["positions"])
+        return cls()
+
+    def save(self) -> None:
+        if not self.persist:
+            return
+        C.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        C.PAPER_ACCOUNT_FILE.write_text(json.dumps(
+            {"cash": self.cash, "positions": self.positions}, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+
+    def get_cash(self) -> float:
+        return self.cash
+
+    def get_positions(self) -> dict[str, Position]:
+        return {t: Position(int(p["qty"]), float(p["avg_price"])) for t, p in self.positions.items()}
+
+    def get_open_orders(self) -> list[dict]:
+        return []   # 모의 계좌는 즉시 체결
+
+    def place_order(self, o: OrderRequest) -> OrderResult:
+        if o.qty <= 0:
+            return OrderResult(False, message="수량 0")
+        if o.side == "BUY":
+            px = round_to_tick(o.price * (1 + C.SLIPPAGE), up=True)
+            fee = o.qty * px * C.FEE
+            total = o.qty * px + fee
+            if total > self.cash:
+                return OrderResult(False, message="현금 부족")
+            self.cash -= total
+            old = self.positions.get(o.ticker)
+            if old:
+                q = old["qty"] + o.qty
+                old["avg_price"] = (old["qty"] * old["avg_price"] + o.qty * px) / q
+                old["qty"] = q
+            else:
+                self.positions[o.ticker] = {"qty": o.qty, "avg_price": px}
+            res = OrderResult(True, o.qty, px, fee)
+        elif o.side == "SELL":
+            pos = self.positions.get(o.ticker)
+            if not pos or pos["qty"] < o.qty:
+                return OrderResult(False, message="보유 수량 부족")
+            px = round_to_tick(o.price * (1 - C.SLIPPAGE))
+            cost = o.qty * px * (C.FEE + C.SELL_TAX)
+            self.cash += o.qty * px - cost
+            pos["qty"] -= o.qty
+            if pos["qty"] == 0:
+                del self.positions[o.ticker]
+            res = OrderResult(True, o.qty, px, cost)
+        else:
+            return OrderResult(False, message=f"알 수 없는 주문 {o.side}")
+        if self.log_trades:
+            log_trade(self.now or datetime.now(), o, res)
+        return res
+
+
+def log_trade(when: datetime, o: OrderRequest, r: OrderResult) -> None:
+    C.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    new = not C.TRADES_FILE.exists()
+    with C.TRADES_FILE.open("a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["time", "side", "ticker", "name", "qty", "price", "cost", "memo"])
+        w.writerow([when.strftime("%Y-%m-%d %H:%M"), o.side, o.ticker, C.WATCHLIST.get(o.ticker, ""),
+                    r.filled_qty, round(r.fill_price), round(r.cost), o.memo])
+    print(f"  [{o.side}] {C.WATCHLIST.get(o.ticker, o.ticker)} {r.filled_qty}주 @ {r.fill_price:,.0f}  {o.memo}")
+
+
+# ───────────────────── 토스증권 자리 ─────────────────────
+class TossBroker(Broker):
+    """토스증권 Open API 연결용 뼈대. 함수 안의 TODO 만 채우면 봇 전체가 그대로 동작합니다.
+
+    참고(2026-12 기준, 공식 문서로 꼭 다시 확인):
+      - 기본 주소 https://openapi.tossinvest.com
+      - 인증: POST /oauth2/token (client credentials) → access token
+      - 계좌 관련 호출에는 X-Tossinvest-Account 헤더
+      - 환경변수: TOSSINVEST_CLIENT_ID, TOSSINVEST_CLIENT_SECRET, TOSSINVEST_ACCOUNT
+    키는 코드에 쓰지 말고 환경변수(또는 Streamlit Secrets)로만 넣으세요.
+    """
+    name = "toss"
+    BASE_URL = "https://openapi.tossinvest.com"
+
+    def __init__(self) -> None:
+        self.client_id = os.environ.get("TOSSINVEST_CLIENT_ID", "")
+        self.client_secret = os.environ.get("TOSSINVEST_CLIENT_SECRET", "")
+        self.account = os.environ.get("TOSSINVEST_ACCOUNT", "")
+        if not (self.client_id and self.client_secret and self.account):
+            raise RuntimeError("TOSSINVEST_CLIENT_ID / _SECRET / _ACCOUNT 환경변수를 먼저 설정하세요.")
+        self._token: str | None = None
+        self._token_expiry: datetime | None = None
+
+    # TODO ① 인증: requests.post(f"{BASE_URL}/oauth2/token", data={grant_type, client_id, client_secret})
+    #          응답의 access_token, expires_in 을 저장하고 만료 전에 재발급.
+    def _headers(self) -> dict:
+        raise NotImplementedError("토스 인증 구현 필요: _headers()가 Authorization과 X-Tossinvest-Account를 돌려주게")
+
+    # TODO ② 조회 (조회 API부터 붙여서 PaperBroker와 숫자가 맞는지 확인하는 것을 권장)
+    def get_cash(self) -> float:
+        raise NotImplementedError("토스 예수금(주문 가능 금액) 조회 구현 필요")
+
+    def get_positions(self) -> dict[str, Position]:
+        raise NotImplementedError("토스 보유 종목 조회 구현 필요: {'005930.KS': Position(qty, avg_price)} 형태로")
+
+    def get_open_orders(self) -> list[dict]:
+        raise NotImplementedError("토스 미체결 주문 조회 구현 필요: [{'ticker': '005930.KS', ...}]")
+
+    # TODO ③ 주문: 아래 안전장치는 지우지 말고, 그 아래에 실제 호출을 넣으세요.
+    def place_order(self, order: OrderRequest) -> OrderResult:
+        if os.environ.get("BOT_LIVE") != "1":
+            return OrderResult(False, message="BOT_LIVE=1 이 아니라 실주문 차단")
+        if order.qty * order.price > C.MAX_ORDER_KRW:
+            return OrderResult(False, message="1회 주문 한도 초과")
+        raise NotImplementedError("토스 주문 API는 직접 구현하세요 (지정가, to_krx_code(order.ticker) 사용)")
+
+
+def make_broker(kind: str) -> Broker:
+    if kind == "paper":
+        return PaperBroker.load()
+    if kind == "toss":
+        return TossBroker()
+    raise ValueError(kind)
+
+
+# ───────────── 시세 지표 · 매수 신호 · 시장 위험 점수 ─────────────
+# ───────────────────── 시세 ─────────────────────
+def fetch_prices(ticker: str, period: str = "1y") -> pd.DataFrame:
+    import yfinance as yf
+    df = yf.download(ticker, period=period, interval="1d", progress=False, auto_adjust=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df.dropna(subset=["Open", "High", "Low", "Close"])
+
+
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    c = df["Close"]
+    df["MA5"] = c.rolling(5).mean()
+    df["MA20"] = c.rolling(20).mean()
+    df["MA50"] = c.rolling(50).mean()
+    delta = c.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    df["RSI"] = 100 - 100 / (1 + gain / loss.replace(0, 1e-9))
+    df["VOL_RATIO"] = df["Volume"] / df["Volume"].rolling(20).mean()
+    prev_close = c.shift(1)
+    tr = pd.concat([df["High"] - df["Low"], (df["High"] - prev_close).abs(),
+                    (df["Low"] - prev_close).abs()], axis=1).max(axis=1)
+    df["ATR"] = tr.rolling(C.ATR_PERIOD).mean()
+    df["PIVOT"] = df["High"].shift(1).rolling(C.PIVOT_LOOKBACK).max()   # 오늘 제외 직전 20일 고가
+    df["CHG"] = c / prev_close - 1
+    return df
+
+
+def validate(df: pd.DataFrame | None, today: pd.Timestamp) -> str | None:
+    """데이터가 믿을 만하면 None, 아니면 이유 문자열."""
+    if df is None or df.empty:
+        return "시세 없음"
+    if len(df) < 60:
+        return f"시세 {len(df)}일뿐 (60일 필요)"
+    if (pd.Timestamp(today).normalize() - df.index[-1].normalize()).days > C.STALE_DATA_DAYS:
+        return f"마지막 시세 {df.index[-1].date()} (오래됨)"
+    last = df.iloc[-1]
+    if pd.isna(last.get("ATR")) or last["Close"] <= 0:
+        return "지표 계산 불가"
+    # 상하한가 ±30%를 넘는 움직임은 액면분할·오류일 가능성 → 그날은 판단하지 않음
+    if abs(last["CHG"]) > C.PRICE_LIMIT + 0.005:
+        return f"전일 대비 {last['CHG']:.0%} (상하한가 초과, 분할·오류 의심)"
+    return None
+
+
+# ───────────────────── 매수 신호 ─────────────────────
+def rule_signal(df: pd.DataFrame) -> str:
+    """BUY / SELL / NONE.
+    BUY : 5일선이 20일선 위 + 종가가 피벗(직전 20일 고가) 돌파 + RSI 50~75 + 거래량 1.2배 이상
+    SELL: 5일선이 20일선을 하향 돌파 (데드크로스)"""
+    if len(df) < 22:
+        return "NONE"
+    prev, now = df.iloc[-2], df.iloc[-1]
+    if prev["MA5"] >= prev["MA20"] and now["MA5"] < now["MA20"]:
+        return "SELL"
+    if (now["MA5"] > now["MA20"] and now["Close"] > now["PIVOT"]
+            and 50 <= now["RSI"] <= 75 and now["VOL_RATIO"] >= 1.2):
+        return "BUY"
+    return "NONE"
+
+
+# ───────────────────── 시장 필터 ─────────────────────
+@dataclass
+class Regime:
+    score: int | None               # 0~100, None 이면 판단 불가
+    zone: str                       # GREEN / YELLOW / ORANGE / RED / UNKNOWN
+    risk_mult: float                # 신규 매수 위험 배수
+    reasons: list[str] = field(default_factory=list)
+
+    def __str__(self) -> str:
+        s = "?" if self.score is None else self.score
+        return f"{self.zone}({s}점, 위험배수 {self.risk_mult:.2f}) " + "; ".join(self.reasons)
+
+
+def distribution_days(idx: pd.DataFrame, lookback: int = C.DIST_DAY_LOOKBACK) -> int | None:
+    """지수가 -0.2% 이상 하락하면서 거래량이 전일보다 늘어난 날 수. 거래량 없으면 None."""
+    tail = idx.tail(lookback + 1)
+    if "Volume" not in tail or (tail["Volume"].fillna(0) <= 0).mean() > 0.2:
+        return None
+    chg = tail["Close"].pct_change()
+    vol_up = tail["Volume"] > tail["Volume"].shift(1)
+    return int(((chg <= C.DIST_DAY_DROP) & vol_up).iloc[1:].sum())
+
+
+def market_regime(idx: pd.DataFrame | None, today: pd.Timestamp | None = None) -> Regime:
+    """지수 기반 간단 위험 점수. (market-top-detector 아이디어를 축약)
+    분배일 최대 40 + 50일선 아래 20 + 200일선 아래 15 + 50일선 하락 15 + 고점 대비 -7% 이상 10"""
+    if idx is None or len(idx) < 200:
+        return Regime(None, "UNKNOWN", 0.0, ["지수 데이터 부족 → 신규 매수 중단"])
+    if today is not None and (pd.Timestamp(today).normalize() - idx.index[-1].normalize()).days > C.STALE_DATA_DAYS:
+        return Regime(None, "UNKNOWN", 0.0, ["지수 데이터 오래됨 → 신규 매수 중단"])
+    c = idx["Close"]
+    ma50, ma200 = c.rolling(50).mean(), c.rolling(200).mean()
+    score, why = 0, []
+    dd = distribution_days(idx)
+    if dd is None:
+        score += 15
+        why.append("지수 거래량 없음(+15)")
+    else:
+        pts = min(40, dd * 7)
+        score += pts
+        why.append(f"분배일 {dd}개(+{pts})")
+    if c.iloc[-1] < ma50.iloc[-1]:
+        score += 20
+        why.append("50일선 아래(+20)")
+    if c.iloc[-1] < ma200.iloc[-1]:
+        score += 15
+        why.append("200일선 아래(+15)")
+    if ma50.iloc[-1] < ma50.iloc[-6]:
+        score += 15
+        why.append("50일선 하락 중(+15)")
+    off_high = c.iloc[-1] / c.tail(60).max() - 1
+    if off_high <= -0.07:
+        score += 10
+        why.append(f"60일 고점 대비 {off_high:.0%}(+10)")
+    score = min(100, score)
+    for upper, zone, mult in C.REGIME_ZONES:
+        if score <= upper:
+            return Regime(score, zone, mult, why)
+    return Regime(score, "RED", 0.0, why)
+
+
+# ───────────── 봇 상태 저장 (손절선 · 기준 자산 · 잠금) ─────────────
+@dataclass
+class TradePlan:
+    entry: float
+    stop: float           # 종가 기준 손절선 (1차 목표 후 본전 → 트레일링으로 올라감)
+    hard_stop: float      # 칼손절선 (장중 저가 기준)
+    target1: float
+    r: float              # 1R = 진입가 - 최초 손절선 (원)
+    entry_date: str
+    initial_qty: int
+    highest_close: float
+    bars_held: int = 0
+    t1_done: bool = False
+    realized: float = 0.0     # 부분 매도로 이미 확정한 손익 (원)
+    signal_id: str = ""
+    last_bar: str = ""        # 마지막으로 반영한 일봉 날짜 (하루 여러 번 실행해도 보유일은 하루만 증가)
+
+
+@dataclass
+class BotState:
+    snapshots: dict = field(default_factory=dict)       # {"day": [key, equity], "week": ..., "month": ...}
+    closed_trades: list = field(default_factory=list)   # [{"ticker","time","pnl","pnl_pct","reason"}]
+    cooldown_until: str | None = None
+    streak_counted_until: str | None = None             # 이 시각 이전 손실은 연속 손실 계산에서 제외
+    order_locks: dict = field(default_factory=dict)     # ticker -> 만료 시각 ISO
+    reentry_block: dict = field(default_factory=dict)   # ticker -> 재진입 가능 날짜 ISO
+    plans: dict = field(default_factory=dict)           # ticker -> TradePlan(dict)
+    last_equity: float | None = None                    # 직전 실행 종료 시 총자산 (새 기간의 기준점)
+
+    # ── 저장/불러오기 ──
+    @classmethod
+    def load(cls, path=None) -> "BotState":
+        """path 를 주면 그 파일을 사용 (앱에서 계좌별로 따로 저장할 때). 없으면 config.STATE_FILE."""
+        p = path or C.STATE_FILE
+        obj = cls(**json.loads(p.read_text(encoding="utf-8"))) if p.exists() else cls()
+        obj._path = p
+        return obj
+
+    def save(self) -> None:
+        p = getattr(self, "_path", None) or C.STATE_FILE
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)                  # 쓰다가 꺼져도 파일이 깨지지 않게
+
+    # ── 보조 ──
+    def plan(self, ticker: str) -> TradePlan | None:
+        d = self.plans.get(ticker)
+        return TradePlan(**d) if d else None
+
+    def set_plan(self, ticker: str, p: TradePlan | None) -> None:
+        if p is None:
+            self.plans.pop(ticker, None)
+        else:
+            self.plans[ticker] = asdict(p)
+
+    def is_locked(self, ticker: str, now: datetime) -> bool:
+        until = self.order_locks.get(ticker)
+        return bool(until) and now < datetime.fromisoformat(until)
+
+    def lock(self, ticker: str, until: datetime) -> None:
+        self.order_locks[ticker] = until.isoformat()
+
+    def purge_expired_locks(self, now: datetime) -> None:
+        self.order_locks = {t: u for t, u in self.order_locks.items() if now < datetime.fromisoformat(u)}
+        self.reentry_block = {t: u for t, u in self.reentry_block.items()
+                              if now.date() < datetime.fromisoformat(u).date()}
+
+
+# ───────────── 서킷브레이커 · 포지션 사이저 · 주문 전 게이트 ─────────────
+OK, BLOCKED, HALTED = "OK", "BLOCKED", "HALTED"
+GO, NO_GO, REVIEW = "GO", "NO_GO", "REVIEW_REQUIRED"
+
+
+# ───────────────────── ① 서킷브레이커 ─────────────────────
+@dataclass
+class BreakerStatus:
+    status: str                         # OK / BLOCKED / HALTED
+    reasons: list[str] = field(default_factory=list)
+    metrics: dict = field(default_factory=dict)
+
+    @property
+    def allows_new_risk(self) -> bool:
+        return self.status == OK
+
+    def __str__(self) -> str:
+        return f"{self.status}" + (f" ({'; '.join(self.reasons)})" if self.reasons else "")
+
+
+def period_keys(now: datetime) -> dict[str, str]:
+    y, w, _ = now.isocalendar()
+    return {"day": now.strftime("%Y-%m-%d"), "week": f"{y}-W{w:02d}", "month": now.strftime("%Y-%m")}
+
+
+def update_snapshots(state: BotState, equity: float, now: datetime) -> None:
+    """새 날·주·달이 시작되면 직전 실행 종료 시점 총자산(=전일 종가 기준)을 기준점으로 저장.
+    처음 실행이라 기록이 없으면 지금 총자산을 쓴다. 거래 전에 호출해야 합니다."""
+    base = state.last_equity if state.last_equity else equity
+    for period, key in period_keys(now).items():
+        snap = state.snapshots.get(period)
+        if not snap or snap[0] != key:
+            state.snapshots[period] = [key, base]
+
+
+def record_closed_trade(state: BotState, ticker: str, now: datetime, pnl: float, cost_basis: float,
+                        reason: str) -> None:
+    state.closed_trades.append({"ticker": ticker, "time": now.isoformat(), "pnl": round(pnl),
+                                "pnl_pct": round(pnl / cost_basis, 4) if cost_basis else 0.0,
+                                "reason": reason})
+    state.closed_trades = state.closed_trades[-200:]
+
+
+def evaluate_breaker(state: BotState, equity: float, now: datetime,
+                     data_issues: list[str] | None = None) -> BreakerStatus:
+    """drawdown-circuit-breaker 규칙. 평가손익을 포함한 총자산 기준(더 보수적)."""
+    keys = period_keys(now)
+    reasons, metrics = [], {}
+
+    # 데이터가 불완전하면 판단 자체를 멈춤
+    halts = list(data_issues or [])
+    for period in ("day", "week", "month"):
+        snap = state.snapshots.get(period)
+        if not snap or snap[0] != keys[period] or not snap[1] or snap[1] <= 0:
+            halts.append(f"{period} 기준 자산 없음")
+    if equity is None or not math.isfinite(equity) or equity <= 0:
+        halts.append("총자산 계산 불가")
+    if halts:
+        return BreakerStatus(HALTED, halts)
+
+    for period, limit, label in (("day", C.DAILY_LOSS_LIMIT, "일"),
+                                 ("week", C.WEEKLY_LOSS_LIMIT, "주"),
+                                 ("month", C.MONTHLY_LOSS_LIMIT, "월")):
+        chg = equity / state.snapshots[period][1] - 1
+        metrics[period] = round(chg, 4)
+        if chg <= limit:
+            reasons.append(f"{label} 손실 {chg:.2%} ≤ {limit:.0%}")
+
+    # 연속 손실 → 쿨다운
+    counted_from = datetime.fromisoformat(state.streak_counted_until) if state.streak_counted_until else None
+    streak, last_loss = 0, None
+    for t in reversed(state.closed_trades):
+        tt = datetime.fromisoformat(t["time"])
+        if counted_from and tt <= counted_from:
+            break
+        if t["pnl"] < 0:
+            streak += 1
+            last_loss = last_loss or tt
+        else:
+            break
+    metrics["losing_streak"] = streak
+    if streak >= C.LOSING_STREAK and last_loss:
+        state.cooldown_until = (last_loss + timedelta(hours=C.STREAK_COOLDOWN_HOURS)).isoformat()
+        state.streak_counted_until = last_loss.isoformat()     # 같은 연속 손실로 재발동하지 않게
+    if state.cooldown_until and now < datetime.fromisoformat(state.cooldown_until):
+        reasons.append(f"연속 {C.LOSING_STREAK}패 쿨다운 ~{state.cooldown_until[:16]}")
+
+    return BreakerStatus(BLOCKED if reasons else OK, reasons, metrics)
+
+
+# ───────────────────── ② 포지션 사이저 ─────────────────────
+@dataclass
+class SizePlan:
+    qty: int
+    entry: float
+    stop: float
+    hard_stop: float
+    target1: float
+    risk_per_share: float
+    binding: str          # 수량을 결정한 제약
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def r(self) -> float:
+        return self.entry - self.stop
+
+
+def round_trip_cost(price: float) -> float:
+    return price * (2 * C.FEE + C.SELL_TAX + 2 * C.SLIPPAGE)
+
+
+def open_risk(state: BotState, positions: dict) -> float:
+    """보유 종목이 모두 손절선에서 정리될 때 진입가 대비 잃는 돈의 합(원). 본전 이상 손절선은 0."""
+    total = 0.0
+    for t, pos in positions.items():
+        p = state.plan(t)
+        stop = p.stop if p else pos.avg_price * (1 - C.HARD_STOP_PCT)   # 계획 없는 종목은 칼손절선 가정
+        total += max(0.0, pos.avg_price - stop) * pos.qty
+    return total
+
+
+def size_position(equity: float, cash: float, entry: float, atr: float, risk_mult: float,
+                  current_open_risk: float) -> SizePlan:
+    """ATR 기반 손절(2×ATR, 최소 3%)을 정한 뒤 size_with_stop 으로 수량 계산."""
+    stop_dist = max(C.ATR_STOP_MULT * atr, entry * C.MIN_STOP_PCT)
+    return size_with_stop(equity, cash, entry, round_to_tick(entry - stop_dist), risk_mult, current_open_risk)
+
+
+def size_with_stop(equity: float, cash: float, entry: float, stop: float, risk_mult: float,
+                   current_open_risk: float) -> SizePlan:
+    """손절선이 정해져 있을 때 수량 계산 (app.py의 차트 손절선·칼손절선에도 사용).
+    거래당 계좌 0.5% 위험, 총 오픈 리스크 6% 상한, 비중 20%·현금 20%·1회 주문 한도까지 반영."""
+    hard_stop = min(stop, round_to_tick(entry * (1 - C.HARD_STOP_PCT)))
+    r = entry - stop
+    target1 = round_to_tick(entry + C.TARGET1_R * max(r, 0), up=True)
+    rps = max(r, 0) + round_trip_cost(entry)
+    plan = SizePlan(0, entry, stop, hard_stop, target1, rps, "")
+    if r <= 0:
+        plan.binding = "손절선이 진입가 이상"
+        return plan
+    if r / entry > C.MAX_STOP_PCT:
+        plan.binding = f"손절폭 {r / entry:.1%} > {C.MAX_STOP_PCT:.0%} (변동성 과다)"
+        return plan
+    if risk_mult <= 0:
+        plan.binding = "시장 국면상 신규 위험 0"
+        return plan
+
+    buy_px = entry * (1 + C.SLIPPAGE + C.FEE)
+    limits = {
+        "거래당 위험 0.5%": equity * C.RISK_PER_TRADE * risk_mult / rps,
+        "총 오픈 리스크 6%": max(0.0, equity * C.MAX_OPEN_RISK - current_open_risk) / rps,
+        "종목 비중 20%": equity * C.MAX_WEIGHT / buy_px,
+        "현금 20% 유지": max(0.0, cash - equity * C.MIN_CASH_RATIO) / buy_px,
+        "1회 주문 한도": C.MAX_ORDER_KRW / buy_px,
+    }
+    binding = min(limits, key=limits.get)
+    plan.qty = max(0, int(limits[binding]))
+    plan.binding = binding
+    if risk_mult < 1:
+        plan.notes.append(f"시장 국면으로 위험 {risk_mult:.0%}만 사용")
+    return plan
+
+
+# ───────────────────── ③ 주문 전 게이트 ─────────────────────
+@dataclass
+class GateResult:
+    decision: str                       # GO / NO_GO / REVIEW_REQUIRED
+    blocks: list[str] = field(default_factory=list)
+    reviews: list[str] = field(default_factory=list)
+
+    def __str__(self) -> str:
+        return f"{self.decision} " + "; ".join(self.blocks + self.reviews)
+
+
+def pre_trade_gate(*, ticker: str, plan: SizePlan, last_close: float, prev_close: float, pivot: float,
+                   equity: float, cash: float, positions: dict, open_orders: list[dict],
+                   state: BotState, breaker: BreakerStatus, regime, now: datetime,
+                   current_open_risk: float, data_issue: str | None = None,
+                   ai_verdict: tuple[str, str] | None = None) -> GateResult:
+    """pre-trade-discipline-gate. 하나라도 걸리면 NO_GO, 사람 판단이 필요하면 REVIEW_REQUIRED.
+    사이저가 이미 수량을 줄였더라도 여기서 독립적으로 다시 확인합니다(이중 안전장치)."""
+    blocks, reviews = [], []
+    cost = plan.qty * plan.entry * (1 + C.SLIPPAGE + C.FEE)
+
+    # 계좌 상태
+    if not breaker.allows_new_risk:
+        blocks.append(f"서킷브레이커 {breaker}")
+    if regime.zone in ("RED", "UNKNOWN"):
+        blocks.append(f"시장 국면 {regime.zone}")
+    if data_issue:
+        blocks.append(f"데이터 불완전: {data_issue}")
+
+    # 중복 · 복수 매매
+    if ticker in positions:
+        blocks.append("이미 보유 중 (추가 매수 금지)")
+    if any(o.get("ticker") == ticker for o in open_orders):
+        blocks.append("미체결 주문 있음")
+    if state.is_locked(ticker, now):
+        blocks.append("주문 잠금 중 (중복 주문 방지)")
+    if ticker in state.reentry_block:
+        blocks.append(f"손절 후 재진입 금지 ~{state.reentry_block[ticker][:10]}")
+
+    # 계획의 질
+    if plan.qty <= 0:
+        blocks.append(f"수량 0: {plan.binding}")
+    if plan.stop <= 0 or plan.stop >= plan.entry:
+        blocks.append("손절선이 없거나 진입가 이상")
+    elif (plan.target1 - plan.entry) / plan.r < C.MIN_REWARD_RISK - 1e-9:
+        blocks.append(f"손익비 {(plan.target1 - plan.entry) / plan.r:.1f}R < {C.MIN_REWARD_RISK}R")
+
+    # 추격 · 상한가
+    if pivot and pivot > 0:
+        chase = last_close / pivot - 1
+        if chase > C.MAX_CHASE_ABOVE_PIVOT:
+            blocks.append(f"피벗 위 {chase:.1%} 추격 (한도 {C.MAX_CHASE_ABOVE_PIVOT:.0%})")
+    if prev_close > 0 and last_close / prev_close - 1 >= C.LIMIT_UP_BUFFER:
+        blocks.append("상한가 근처 (+29% 이상)")
+
+    # 자금관리 (주문 후 기준)
+    if plan.qty > 0:
+        if (positions.get(ticker).qty * last_close if ticker in positions else 0) + cost > equity * C.MAX_WEIGHT + 1:
+            blocks.append(f"주문 후 비중 {cost / equity:.0%} > {C.MAX_WEIGHT:.0%}")
+        if cash - cost < equity * C.MIN_CASH_RATIO - 1:
+            blocks.append(f"주문 후 현금 {(cash - cost) / equity:.0%} < {C.MIN_CASH_RATIO:.0%}")
+        if current_open_risk + plan.qty * plan.r > equity * C.MAX_OPEN_RISK + 1:
+            blocks.append("주문 후 총 오픈 리스크 6% 초과")
+        if cost > C.MAX_ORDER_KRW:
+            blocks.append(f"1회 주문 한도 초과 ({cost:,.0f}원)")
+
+    # 사람 검토가 필요한 경우
+    if regime.zone == "ORANGE":
+        reviews.append("시장 국면 ORANGE")
+    if ai_verdict and ai_verdict[0] != "BUY":
+        reviews.append(f"AI 보류: {ai_verdict[1]}")
+
+    if blocks:
+        return GateResult(NO_GO, blocks, reviews)
+    if reviews:
+        return GateResult(REVIEW, blocks, reviews)
+    return GateResult(GO)
+
+
+# ───────────── 청산 매니저 ─────────────
+@dataclass
+class ExitAction:
+    qty: int
+    price: float
+    reason: str
+    full: bool
+
+
+@dataclass
+class ExitDecision:
+    actions: list[ExitAction] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def evaluate_exit(plan: TradePlan, qty: int, bar: dict, bar_date: str, regime_zone: str,
+                  signal: str = "NONE") -> ExitDecision:
+    """bar: {'Open','High','Low','Close','ATR'}. plan 은 이 함수 안에서 갱신됩니다(최고가·손절선·보유일)."""
+    d = ExitDecision()
+    o, h, l, c, atr = (float(bar[k]) for k in ("Open", "High", "Low", "Close", "ATR"))
+
+    if bar_date != plan.last_bar:
+        if plan.last_bar:                       # 진입한 날은 보유일로 세지 않음
+            plan.bars_held += 1
+        plan.last_bar = bar_date
+    plan.highest_close = max(plan.highest_close, c)
+
+    def sell_all(price: float, reason: str) -> ExitDecision:
+        d.actions.append(ExitAction(qty, price, reason, True))
+        return d
+
+    if l <= plan.hard_stop:
+        return sell_all(min(o, plan.hard_stop), f"칼손절 (저가 {l:,.0f} ≤ {plan.hard_stop:,.0f})")
+    if c <= plan.stop:
+        if plan.stop < plan.entry:
+            label = "손절"
+        elif plan.t1_done and plan.stop > plan.entry * 1.01:
+            label = "트레일링 스탑"
+        else:
+            label = "본전 스탑"
+        return sell_all(c, f"{label} (종가 {c:,.0f} ≤ {plan.stop:,.0f})")
+    if regime_zone == "RED":
+        return sell_all(c, "시장 국면 RED → 청산")
+
+    remaining = qty
+    if not plan.t1_done and h >= plan.target1:
+        part = int(qty * C.TARGET1_SELL_FRACTION) or qty      # 1주뿐이면 전량
+        fill = max(o, plan.target1)                           # 갭상승이면 시가에 체결
+        d.actions.append(ExitAction(part, fill, f"1차 목표 {C.TARGET1_R:.0f}R 도달 ({fill:,.0f})", part >= qty))
+        remaining -= part
+        plan.t1_done = True
+        plan.stop = max(plan.stop, round_to_tick(plan.entry + round_trip_cost(plan.entry), up=True))
+        d.notes.append(f"손절선 본전으로 → {plan.stop:,.0f}")
+        if remaining <= 0:
+            return d
+
+    if (not plan.t1_done and plan.bars_held >= C.TIMEOUT_DAYS
+            and plan.highest_close < plan.entry + C.TIMEOUT_MIN_R * plan.r):
+        d.actions.append(ExitAction(remaining, c, f"{C.TIMEOUT_DAYS}거래일 미반응 정리", True))
+        return d
+    if not plan.t1_done and signal == "SELL":
+        d.actions.append(ExitAction(remaining, c, "추세 이탈 (데드크로스)", True))
+        return d
+
+    # 다음 봉을 위한 손절선 갱신 (손절선은 올라가기만 함)
+    new_stop = plan.stop
+    if plan.t1_done:
+        new_stop = max(new_stop, round_to_tick(plan.highest_close - C.TRAIL_ATR_MULT * atr))
+    if regime_zone == "ORANGE":
+        new_stop = max(new_stop, round_to_tick(c - 1.5 * atr))
+    if new_stop > plan.stop:
+        d.notes.append(f"손절선 {plan.stop:,.0f} → {new_stop:,.0f}")
+        plan.stop = new_stop
+    return d
+
+
+# ───────────── 신호 사후 기록 · 채점 ─────────────
+FIELDS = ["id", "time", "ticker", "name", "close", "pivot", "entry", "stop", "target1", "qty",
+          "decision", "executed", "regime", "breaker", "reasons"]
+HORIZON = 20
+
+
+def journal_log_signal(now: datetime, ticker: str, close: float, pivot: float, plan, decision: str,
+               executed: bool, regime: str, breaker: str, reasons: list[str],
+               path=None) -> str:
+    path = path or C.SIGNALS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sid = f"{now:%Y%m%d%H%M}-{ticker.split('.')[0]}"
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow({"id": sid, "time": now.isoformat(timespec="minutes"), "ticker": ticker,
+                    "name": C.WATCHLIST.get(ticker, ""), "close": round(close), "pivot": round(pivot or 0),
+                    "entry": round(plan.entry), "stop": round(plan.stop), "target1": round(plan.target1),
+                    "qty": plan.qty, "decision": decision, "executed": int(executed),
+                    "regime": regime, "breaker": breaker, "reasons": " | ".join(reasons)})
+    return sid
+
+
+def grade(row: dict, df: pd.DataFrame) -> dict | None:
+    """신호 이후 일봉으로 채점. 아직 5거래일이 안 지났으면 None."""
+    t0 = pd.Timestamp(row["time"]).normalize()
+    after = df[df.index.normalize() > t0].head(HORIZON)
+    if len(after) < 5:
+        return None
+    entry, stop, target = float(row["entry"]), float(row["stop"]), float(row["target1"])
+    first = "NONE"
+    for _, b in after.iterrows():
+        hit_stop, hit_tgt = b["Low"] <= stop, b["High"] >= target
+        if hit_stop:                    # 같은 날 둘 다면 보수적으로 손절 먼저
+            first = "STOP"
+            break
+        if hit_tgt:
+            first = "TARGET"
+            break
+    executed = str(row["executed"]) == "1"
+    if first == "TARGET":
+        label = "TRUE_POSITIVE" if executed else "MISSED_OPPORTUNITY"
+    elif first == "STOP":
+        if not executed:
+            label = "GOOD_REJECT"
+        else:
+            label = "FALSE_POSITIVE" if row["regime"].startswith("GREEN") else "REGIME_MISMATCH"
+    else:
+        label = "NEUTRAL"
+    r5 = after["Close"].iloc[min(4, len(after) - 1)] / entry - 1
+    return {**row, "first_hit": first, "label": label,
+            "ret_5d": round(r5, 4), f"ret_{len(after)}d_last": round(after["Close"].iloc[-1] / entry - 1, 4),
+            "mfe": round(after["High"].max() / entry - 1, 4), "mae": round(after["Low"].min() / entry - 1, 4)}
+
+
+def postmortem(frames: dict[str, pd.DataFrame], path=None) -> list[dict]:
+    path = path or C.SIGNALS_FILE
+    if not path.exists():
+        print("아직 기록된 신호가 없습니다.")
+        return []
+    rows = list(csv.DictReader(path.open(encoding="utf-8")))
+    graded = [g for r in rows if r["ticker"] in frames and (g := grade(r, frames[r["ticker"]]))]
+    if not graded:
+        print(f"신호 {len(rows)}건 모두 아직 채점할 만큼 시간이 지나지 않았습니다 (5거래일 필요).")
+        return []
+
+    out = path.with_name("signal_postmortem.csv")
+    keys = list(dict.fromkeys(k for g in graded for k in g))
+    with out.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=keys)
+        w.writeheader()
+        w.writerows(graded)
+
+    print(f"채점 {len(graded)}건 / 전체 {len(rows)}건 → {out.name}")
+    for label, n in Counter(g["label"] for g in graded).most_common():
+        print(f"  {label:<19} {n}")
+    # 놓친 기회를 만든 거절 사유 순위 → 어떤 규칙이 너무 빡빡한지
+    blame = defaultdict(int)
+    for g in graded:
+        if g["label"] == "MISSED_OPPORTUNITY":
+            for reason in filter(None, g["reasons"].split(" | ")):
+                blame[reason.split(" ")[0]] += 1
+    if blame:
+        print("  놓친 기회의 거절 사유:", ", ".join(f"{k} {v}회" for k, v in sorted(blame.items(), key=lambda x: -x[1])))
+    return graded
+
+
+# ───────────── 앱 연결부 (모의 계좌 · 자동 청산 · 매수 계획) ─────────────
+HERE = Path(__file__).resolve().parent
+
+
+
+# 앱 기록은 bot_v2 봇과 섞이지 않게 app_data/accounts/<계좌 이름>/ 에 따로 저장.
+# Streamlit은 여러 사람이 동시에 접속하면 같은 프로세스를 쓰므로, 전역 설정을 바꾸지 않고 경로를 직접 넘깁니다.
+APP_DATA = HERE / "app_data" / "accounts"
+
+
+def clean_account_name(name: str | None) -> str:
+    """폴더 이름으로 쓸 수 있게 한글·영문·숫자·-·_ 만 남김 (최대 20자)."""
+    import re
+    n = re.sub(r"[^0-9A-Za-z가-힣_-]", "", (name or "").strip())[:20]
+    return n or "기본"
+
+
+def account_dir(account: str) -> Path:
+    return APP_DATA / clean_account_name(account)
+
+
+def signals_file(account: str) -> Path:
+    return account_dir(account) / "signals.csv"
+
+
+EMPTY_HOLDING = {"qty": 0, "avg_price": 0, "tp": 0, "sl": 0, "mode": "-"}
+ZONE_ORDER = ["GREEN", "YELLOW", "ORANGE", "RED", "UNKNOWN"]
+MACRO_TO_ZONE = {"ON": "GREEN", "CAUTION": "YELLOW", "OFF": "ORANGE"}
+
+
+def is_kr_ticker(ticker: str | None) -> bool:
+    return bool(ticker) and ticker.endswith((".KS", ".KQ"))
+
+
+# ───────────────────── 계좌 저장 (새로고침해도 유지) ─────────────────────
+def load_portfolio(default: dict, account: str = "기본") -> dict:
+    f = account_dir(account) / "portfolio.json"
+    port = default
+    if f.exists():
+        try:
+            port = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    port["_account"] = clean_account_name(account)
+    return port
+
+
+def save_portfolio(port: dict) -> None:
+    d = account_dir(port.get("_account", "기본"))
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / "portfolio.tmp"
+    tmp.write_text(json.dumps(port, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    tmp.replace(d / "portfolio.json")
+
+
+def load_state(account: str = "기본") -> BotState:
+    path = account_dir(account) / "bot_state.json"
+    try:
+        return BotState.load(path)
+    except Exception:
+        st = BotState()
+        st._path = path
+        return st
+
+
+def reset_account(account: str, start_cash: float = 10_000_000) -> dict:
+    port = {"cash": start_cash, "holdings": {}, "history": [], "_account": clean_account_name(account)}
+    save_portfolio(port)
+    st = BotState()
+    st._path = account_dir(account) / "bot_state.json"
+    st.save()
+    return port
+
+
+# ───────────────────── 시세 준비 ─────────────────────
+def prepare_daily(raw: pd.DataFrame | None) -> pd.DataFrame | None:
+    """yfinance history() 일봉 → bot_v2 지표(ATR·피벗 등) 추가. 시간대 정보 제거."""
+    if raw is None or raw.empty:
+        return None
+    df = raw.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    if getattr(df.index, "tz", None) is not None:
+        df.index = df.index.tz_localize(None)
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    return add_indicators(df[["Open", "High", "Low", "Close", "Volume"]])
+
+
+def combined_regime(index_daily: pd.DataFrame | None, macro_state: str | None, now: datetime) -> Regime:
+    """시장 필터 점수(KOSPI)와 기존 매크로 스위치 중 더 나쁜 쪽을 따른다."""
+    idx = index_daily.copy() if index_daily is not None else None
+    if idx is not None and getattr(idx.index, "tz", None) is not None:
+        idx.index = idx.index.tz_localize(None)
+    reg = market_regime(idx, pd.Timestamp(now))
+    mz = MACRO_TO_ZONE.get(macro_state or "", None)
+    if mz and reg.zone != "UNKNOWN" and ZONE_ORDER.index(mz) > ZONE_ORDER.index(reg.zone):
+        mult = {z: m for _, z, m in C.REGIME_ZONES}[mz]
+        return Regime(reg.score, mz, mult, reg.reasons + [f"매크로 스위치 {macro_state} → {mz}"])
+    return reg
+
+
+# ───────────────────── 계좌 계산 ─────────────────────
+def mark_prices(port: dict, daily: dict[str, pd.DataFrame | None], current: dict[str, float]) -> dict[str, float]:
+    """보유 종목 현재가: 화면 종목은 현재가, 나머지는 일봉 종가, 없으면 평단."""
+    out = {}
+    for name, h in port["holdings"].items():
+        if h.get("qty", 0) <= 0:
+            continue
+        df = daily.get(h.get("ticker", ""))
+        if name in current:
+            out[name] = current[name]
+        elif df is not None and not df.empty:
+            out[name] = float(df["Close"].iloc[-1])
+        else:
+            out[name] = float(h["avg_price"])
+    return out
+
+
+def equity_of(port: dict, prices: dict[str, float]) -> float:
+    return port["cash"] + sum(h["qty"] * prices.get(n, h["avg_price"])
+                              for n, h in port["holdings"].items() if h.get("qty", 0) > 0)
+
+
+def open_risk_of(port: dict) -> float:
+    total = 0.0
+    for h in port["holdings"].values():
+        if h.get("qty", 0) <= 0:
+            continue
+        stop = h.get("sl") or h["avg_price"] * (1 - C.HARD_STOP_PCT)
+        total += max(0.0, h["avg_price"] - stop) * h["qty"]
+    return total
+
+
+def data_issues_of(port: dict, daily: dict, now: datetime) -> list[str]:
+    issues = []
+    for name, h in port["holdings"].items():
+        if h.get("qty", 0) > 0 and is_kr_ticker(h.get("ticker")):
+            why = validate(daily.get(h["ticker"]), pd.Timestamp(now))
+            if why:
+                issues.append(f"보유 {name}: {why}")
+    return issues
+
+
+def breaker_status(state: BotState, port: dict, prices: dict, daily: dict, regime: Regime,
+                   now: datetime) -> BreakerStatus:
+    eq = equity_of(port, prices)
+    update_snapshots(state, eq, now)
+    issues = data_issues_of(port, daily, now)
+    if regime.zone == "UNKNOWN":
+        issues += regime.reasons
+    st = evaluate_breaker(state, eq, now, issues)
+    if not issues:
+        state.last_equity = eq
+    return st
+
+
+# ───────────────────── 매수 계획 + 게이트 ─────────────────────
+def plan_buy(*, port: dict, state: BotState, name: str, ticker: str, price: float, stop: float,
+             daily: pd.DataFrame | None, prices: dict, breaker: BreakerStatus, regime: Regime,
+             now: datetime, ai_veto: bool = False, scout_fraction: float = 1.0,
+             budget: float | None = None, extra_reviews: list[str] | None = None):
+    """사이저로 수량을 정하고 게이트로 판정. (SizePlan, GateResult) 반환."""
+    eq = equity_of(port, prices)
+    cur_risk = open_risk_of(port)
+    plan = size_with_stop(eq, port["cash"], price, round_to_tick(stop), regime.risk_mult, cur_risk)
+    if scout_fraction < 1 and plan.qty > 0:
+        plan.qty = max(1, int(plan.qty * scout_fraction))
+        plan.notes.append(f"정찰병 {scout_fraction:.0%}")
+    if budget is not None and plan.qty > 0:
+        cap = int(budget // (price * (1 + C.SLIPPAGE + C.FEE)))
+        if cap < plan.qty:
+            plan.qty, plan.binding = cap, "입력한 투자 금액"
+
+    last_close = prev_close = price
+    pivot, data_issue = 0.0, None
+    if daily is not None and len(daily) >= 2:
+        prev_close = float(daily["Close"].iloc[-2]) if daily.index[-1].date() == now.date() else float(daily["Close"].iloc[-1])
+        pivot = float(daily["PIVOT"].iloc[-1]) if pd.notna(daily["PIVOT"].iloc[-1]) else 0.0
+    data_issue = validate(daily, pd.Timestamp(now))
+
+    holding_names = {n for n, h in port["holdings"].items() if h.get("qty", 0) > 0}
+    positions = {ticker: _Pos(port["holdings"][name])} if name in holding_names else {}
+    gate = pre_trade_gate(ticker=ticker, plan=plan, last_close=last_close, prev_close=prev_close, pivot=pivot,
+                          equity=eq, cash=port["cash"], positions=positions, open_orders=[], state=state,
+                          breaker=breaker, regime=regime, now=now, current_open_risk=cur_risk,
+                          data_issue=data_issue,
+                          ai_verdict=("SKIP", "AI 심사 VETO") if ai_veto else None)
+    gate.reviews += list(extra_reviews or [])          # 앱 신호등 빨간불 등 → 사람 확인 필요
+    if gate.decision == GO and gate.reviews:
+        gate.decision = REVIEW
+    return plan, gate
+
+
+class _Pos:
+    def __init__(self, h):
+        self.qty, self.avg_price = int(h["qty"]), float(h["avg_price"])
+
+
+# ───────────────────── 체결 (모의) ─────────────────────
+def _hist(port, name, kind, qty, price, memo, fmt):
+    port["history"].append({"시간": datetime.now().strftime("%m/%d %H:%M"), "종목": name, "구분": kind,
+                            "수량": qty, "체결가": fmt(price), "손익": memo})
+
+
+def execute_buy(*, port: dict, state: BotState, name: str, ticker: str, plan, mode: str, now: datetime,
+                fmt=lambda p: f"{p:,.0f}원", daily: pd.DataFrame | None = None) -> str:
+    px = round_to_tick(plan.entry * (1 + C.SLIPPAGE), up=True)
+    total = plan.qty * px * (1 + C.FEE)
+    if plan.qty <= 0 or total > port["cash"]:
+        return "예수금 부족 또는 수량 0"
+    state.lock(ticker, now + timedelta(minutes=C.ORDER_LOCK_MINUTES))
+    port["cash"] -= total
+    r = px - plan.stop
+    tp = TradePlan(entry=px, stop=plan.stop, hard_stop=plan.hard_stop,
+                   target1=round_to_tick(px + C.TARGET1_R * r, up=True), r=r,
+                   entry_date=now.date().isoformat(), initial_qty=plan.qty, highest_close=px,
+                   last_bar=str(daily.index[-1].date()) if daily is not None and len(daily) else now.date().isoformat())
+    port["holdings"][name] = {"qty": plan.qty, "avg_price": px, "tp": tp.target1, "sl": tp.stop,
+                              "mode": mode, "ticker": ticker, "plan": asdict(tp), "realized": 0.0}
+    _hist(port, name, "🔴 매수 (게이트 GO)", plan.qty, px, f"1차목표 {fmt(tp.target1)} / 손절 {fmt(tp.stop)} / 칼손절 {fmt(tp.hard_stop)}", fmt)
+    save_portfolio(port)
+    state.save()
+    return ""
+
+
+def execute_sell(*, port: dict, state: BotState, name: str, qty: int, price: float, reason: str,
+                 now: datetime, fmt=lambda p: f"{p:,.0f}원", kind: str = "🔵 매도") -> float:
+    """매도 + 비용 반영 + 완전 청산이면 손실 기록(서킷브레이커 연속 손실 계산용). 손익(원) 반환."""
+    h = port["holdings"].get(name)
+    if not h or h.get("qty", 0) < qty or qty <= 0:
+        return 0.0
+    kr = is_kr_ticker(h.get("ticker"))
+    px = round_to_tick(price * (1 - C.SLIPPAGE)) if kr else price
+    cost = qty * px * (C.FEE + C.SELL_TAX) if kr else 0.0
+    pnl = qty * (px - h["avg_price"] * (1 + (C.FEE if kr else 0))) - cost
+    port["cash"] += qty * px - cost
+    h["qty"] -= qty
+    h["realized"] = h.get("realized", 0.0) + pnl
+    _hist(port, name, kind, qty, px, f"{pnl:+,.0f} ({reason})", fmt)
+    if h["qty"] == 0:
+        total = h["realized"]
+        ticker = h.get("ticker", name)
+        basis = (h.get("plan") or {}).get("initial_qty", qty) * h["avg_price"]
+        record_closed_trade(state, ticker, now, total, basis, reason)
+        if total < 0 and "손절" in reason:
+            state.reentry_block[ticker] = (now + timedelta(days=C.REENTRY_COOLDOWN_DAYS)).isoformat()
+        state.set_plan(ticker, None)
+        port["holdings"][name] = dict(EMPTY_HOLDING)
+    state.lock(h.get("ticker", name), now + timedelta(minutes=C.ORDER_LOCK_MINUTES))
+    save_portfolio(port)
+    state.save()
+    return pnl
+
+
+# ───────────────────── 자동 청산 (모든 보유 한국 종목) ─────────────────────
+def run_exits(*, port: dict, state: BotState, daily: dict[str, pd.DataFrame | None], current: dict[str, float],
+              regime: Regime, now: datetime, fmt=lambda p: f"{p:,.0f}원") -> list[tuple[str, str]]:
+    """청산 매니저를 돌려 (level, message) 목록 반환. level: success / error / info."""
+    msgs = []
+    for name, h in list(port["holdings"].items()):
+        if h.get("qty", 0) <= 0 or not is_kr_ticker(h.get("ticker")):
+            continue
+        df = daily.get(h["ticker"])
+        if validate(df, pd.Timestamp(now)):
+            continue
+        bar = df.iloc[-1].to_dict()
+        if name in current:                     # 화면에서 본 현재가가 더 최신이면 반영
+            c = current[name]
+            bar.update(Close=c, High=max(bar["High"], c), Low=min(bar["Low"], c))
+        bar_date = str(df.index[-1].date())
+        p = h.get("plan")
+        if p:
+            plan = TradePlan(**p)
+        else:                                   # v2.3에서 산 종목: 기존 손절·목표로 계획 생성
+            avg = float(h["avg_price"])
+            stop = float(h.get("sl") or avg * (1 - C.MIN_STOP_PCT))
+            plan = TradePlan(entry=avg, stop=stop, hard_stop=min(stop, round_to_tick(avg * (1 - C.HARD_STOP_PCT))),
+                             target1=float(h.get("tp") or avg + C.TARGET1_R * (avg - stop)), r=max(avg - stop, 1),
+                             entry_date=bar_date, initial_qty=int(h["qty"]), highest_close=avg, last_bar=bar_date)
+        dec = evaluate_exit(plan, int(h["qty"]), bar, bar_date, regime.zone, rule_signal(df))
+        h["plan"], h["tp"], h["sl"] = asdict(plan), plan.target1, plan.stop
+        for note in dec.notes:
+            msgs.append(("info", f"🛡️ {name}: {note}"))
+        for a in dec.actions:
+            pnl = execute_sell(port=port, state=state, name=name, qty=a.qty, price=a.price, reason=a.reason,
+                               now=now, fmt=fmt, kind="🟢 자동 청산" if pnl_positive(a.price, plan) else "🔴 자동 청산")
+            lvl = "success" if pnl >= 0 else "error"
+            msgs.append((lvl, f"**[자동 청산]** {name} {a.qty}주 — {a.reason} (손익 {pnl:+,.0f}원)"))
+    save_portfolio(port)
+    state.save()
+    return msgs
+
+
+def pnl_positive(price: float, plan: TradePlan) -> bool:
+    return price >= plan.entry
+
+
+def log_signal(now, ticker, price, pivot, plan, gate, regime, breaker, executed, account: str = "기본"):
+    journal_log_signal(now, ticker, price, pivot, plan, gate.decision, executed,
+                       f"{regime.zone}({regime.score})", breaker.status, gate.blocks + gate.reviews,
+                       path=signals_file(account))
+
+
+# 앱 본문에서는 safety.이름 으로 부릅니다 (예전 import app_safety as safety 와 똑같이 쓰려고)
+import types as _types
+safety = _types.SimpleNamespace(**{_n: globals()[_n] for _n in ['C', 'is_kr_ticker', 'clean_account_name', 'account_dir', 'signals_file', 'load_portfolio', 'save_portfolio', 'load_state', 'reset_account', 'prepare_daily', 'combined_regime', 'mark_prices', 'equity_of', 'open_risk_of', 'breaker_status', 'plan_buy', 'execute_buy', 'execute_sell', 'run_exits', 'log_signal', 'BotState', 'TradePlan']})
+safety.journal = _types.SimpleNamespace(postmortem=postmortem)
+safety.is_kr = is_kr_ticker
+
+
+_acct = safety.clean_account_name(st.sidebar.text_input(
+    "👤 내 모의 계좌 이름", value=st.session_state.get("account_name", "기본"),
+    help="친구들과 같은 주소(Streamlit Cloud)를 쓰면 이름별로 계좌가 따로 저장됩니다."))
+if st.session_state.get("account_name") != _acct:
+    st.session_state.account_name = _acct
+    st.session_state.pop("portfolio", None)
 
 if 'portfolio' not in st.session_state:
-    st.session_state.portfolio = {
+    # v2.4: 서킷브레이커가 일·주·월 손실을 계산하려면 계좌가 새로고침 후에도 남아 있어야 해서 파일에 저장
+    st.session_state.portfolio = safety.load_portfolio({
         "cash": 10000000,
         "holdings": {},
         "history": []
-    }
+    }, _acct)
 
 def get_secret_key(key_name):
     val = os.getenv(key_name)
@@ -531,6 +1749,7 @@ MENU_LIST = [
     "📰 종목 뉴스 검색실",
     "🗓️ 과거 시나리오 복기 및 비교", 
     "💰 모의투자 트레이딩룸",
+    "🛡️ 리스크 관리실",
     "📚 주식 초보 보조지표 공부방"
 ]
 
@@ -551,6 +1770,8 @@ if selected_mode != st.session_state.app_mode:
     st.rerun()
 app_mode = st.session_state.app_mode
 st.sidebar.markdown("---")
+
+st.sidebar.caption("🔌 주문 연결: 모의 계좌 (토스증권 Open API는 이 파일의 class TossBroker 구현 후 연결)")
 
 st.sidebar.header("⭐ 내 즐겨찾기 관리")
 st.session_state.favorites = st.sidebar.multiselect(
@@ -606,41 +1827,100 @@ if st.sidebar.button("🔄 실시간 시세 즉시 업데이트", type="primary"
 # ==========================================
 # 5. 안정화된 데이터 로드 엔진 & 펀더멘털 & 백테스트
 # ==========================================
-@st.cache_data(ttl=60)
-def load_stable_data(symbol, period, interval, name_for_news):
-    if not symbol: return None, [], {}
-    
-    try:
-        ticker = yf.Ticker(symbol)
-        df = ticker.history(period=period, interval=interval)
-        
-        if df.empty or len(df) < 10:
-            df = ticker.history(period="6mo", interval="1d")
-            
-        df = df.dropna(subset=['Close'])
-        if df.empty: return None, [], {}
-        
-        try:
-            info = ticker.info
-            financials = {
-                "PER (주가수익비율)": round(info.get("trailingPE"), 2) if info.get("trailingPE") else "N/A",
-                "PBR (주가순자산비율)": round(info.get("priceToBook"), 2) if info.get("priceToBook") else "N/A",
-                "ROE (자기자본이익률)": f"{round(info.get('returnOnEquity', 0) * 100, 2)}%" if info.get("returnOnEquity") else "N/A"
-            }
-        except Exception:
-            financials = {"PER": "조회 불가", "PBR": "조회 불가", "ROE": "조회 불가"}
+FDR_PERIOD_DAYS = {"1d": 200, "5d": 200, "1mo": 200, "6mo": 200, "1y": 400, "2y": 800}
 
-        df = add_technical_indicators(df)
-        news_titles = fetch_realtime_news(name_for_news)
-        return df, news_titles, financials
+def _fdr_code(symbol):
+    if symbol in ("^KS11", "^KQ11"):
+        return symbol[1:]
+    if symbol.endswith((".KS", ".KQ")):
+        return symbol.split(".")[0]
+    return None
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_price_history(symbol, period, interval):
+    """v2.4.1: 시세를 (df, 출처)로 반환. ① yfinance → ② 한국 종목·지수는 FinanceDataReader(네이버·KRX) 일봉.
+    둘 다 실패하면 예외를 던짐 → 실패 결과는 캐시에 남지 않아 다음 새로고침 때 바로 다시 시도.
+    장이 닫힌 주말·휴일에도 두 출처 모두 마지막 거래일까지의 데이터를 돌려줍니다."""
+    errors = []
+    try:
+        tk = yf.Ticker(symbol)
+        df = tk.history(period=period, interval=interval)
+        if df is None or df.empty or len(df) < 10:
+            df = tk.history(period="6mo" if period in ("1d", "5d", "1mo") else period, interval="1d")
+        if df is not None and not df.empty:
+            df = df.dropna(subset=['Close'])
+        if df is not None and not df.empty:
+            return df, "yfinance"
+        errors.append("yfinance: 빈 데이터")
+    except Exception as e:
+        errors.append(f"yfinance: {type(e).__name__} {str(e)[:120]}")
+    code = _fdr_code(symbol)
+    if code:
+        try:
+            start = (datetime.now() - timedelta(days=FDR_PERIOD_DAYS.get(period, 400))).strftime("%Y-%m-%d")
+            df = fdr.DataReader(code, start)
+            df = df[[c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]].dropna(subset=['Close'])
+            if not df.empty:
+                return df, "FinanceDataReader (일봉)"
+            errors.append("FinanceDataReader: 빈 데이터")
+        except Exception as e:
+            errors.append(f"FinanceDataReader: {type(e).__name__} {str(e)[:120]}")
+    raise RuntimeError(" / ".join(errors) or "알 수 없는 오류")
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_financials(symbol):
+    try:
+        info = yf.Ticker(symbol).info
+        return {
+            "PER (주가수익비율)": round(info.get("trailingPE"), 2) if info.get("trailingPE") else "N/A",
+            "PBR (주가순자산비율)": round(info.get("priceToBook"), 2) if info.get("priceToBook") else "N/A",
+            "ROE (자기자본이익률)": f"{round(info.get('returnOnEquity', 0) * 100, 2)}%" if info.get("returnOnEquity") else "N/A"
+        }
     except Exception:
+        return {"PER": "조회 불가", "PBR": "조회 불가", "ROE": "조회 불가"}
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_news(query):
+    return fetch_realtime_news(query)
+
+def load_stable_data(symbol, period, interval, name_for_news):
+    """v2.4.1: 예전에는 시세·재무·뉴스 중 하나만 실패해도 전체가 None이 되고, 그 실패가 60초 캐시에 남았음.
+    이제 시세만 필수이고, 실패 이유는 st.session_state['data_error']에 남겨 화면에 보여줌."""
+    st.session_state["data_error"], st.session_state["data_source"] = "", ""
+    if not symbol:
+        st.session_state["data_error"] = "종목 코드가 비어 있음"
         return None, [], {}
+    try:
+        df, src = fetch_price_history(symbol, period, interval)
+        st.session_state["data_source"] = src
+    except Exception as e:
+        st.session_state["data_error"] = str(e)
+        return None, [], {}
+    df = add_technical_indicators(df)
+    return df, cached_news(name_for_news), fetch_financials(symbol)
+
+@st.cache_data(ttl=60)
+def load_risk_daily(symbol):
+    """v2.4 안전장치용 일봉 1년 (ATR·피벗·손절 판단). 실패하면 None → 데이터 불완전으로 처리."""
+    if not symbol:
+        return None
+    try:
+        return safety.prepare_daily(fetch_price_history(symbol, "1y", "1d")[0])
+    except Exception:
+        return None
+
+@st.cache_data(ttl=600)
+def load_kospi_daily():
+    try:
+        return safety.prepare_daily(fetch_price_history("^KS11", "2y", "1d")[0])
+    except Exception:
+        return None
 
 @st.cache_data(ttl=3600)
 def get_historical_hit_rate(symbol):
     if not symbol: return None
     try:
-        df_1y = yf.Ticker(symbol).history(period="1y", interval="1d")
+        df_1y = fetch_price_history(symbol, "1y", "1d")[0].copy()
         if df_1y.empty or len(df_1y) < 40: return None
         
         close = df_1y['Close'].astype(float)
@@ -789,8 +2069,16 @@ krx_flow = fetch_krx_investor_flow(user_input_ticker)
 dart_info = fetch_dart_disclosures(user_input_ticker)
 
 if df is None or df.empty:
-    st.warning(f"⚠️ '{display_name}' 데이터를 불러올 수 없습니다. 시장이 닫혀있거나 종목 코드를 확인하세요.")
+    st.warning(f"⚠️ '{display_name}' 시세를 불러오지 못했습니다. (장이 닫힌 주말에도 보통은 마지막 거래일 데이터가 나옵니다)")
+    st.caption(f"원인: {st.session_state.get('data_error') or '알 수 없음'}")
+    st.caption("해결: ① 사이드바 '🔄 실시간 시세 즉시 업데이트' 다시 누르기 ② 터미널에서 pip install -U yfinance finance-datareader ③ 종목 코드 확인 (예: 005930.KS)")
     st.stop()
+
+_last_bar_day = pd.Timestamp(df.index[-1]).date()
+if _last_bar_day < datetime.now().date():
+    st.info(f"📅 장이 닫혀 있어 마지막 거래일 **{_last_bar_day}** 데이터로 보여드립니다. (출처: {st.session_state.get('data_source', '-')})")
+elif st.session_state.get("data_source", "").startswith("FinanceDataReader"):
+    st.info("ℹ️ yfinance 응답이 없어 FinanceDataReader 일봉으로 대신 표시합니다.")
 
 latest = df.iloc[-1]
 current_price = round(float(latest['Close']), 2)
@@ -798,7 +2086,31 @@ fmt_price = lambda p: f"{int(round(p)):,}원" if currency_symbol == "원" else f
 
 auto_exit_msg = None
 port_ref = st.session_state.portfolio
-if display_name in port_ref["holdings"]:
+
+# ── v2.4 안전장치: 시장 국면 → 보유 한국 종목 전체 청산 판단 → 서킷브레이커 ──
+risk_now = datetime.now()
+risk_state = safety.load_state(_acct)
+risk_state.purge_expired_locks(risk_now)
+kospi_daily = load_kospi_daily()
+risk_regime = safety.combined_regime(kospi_daily, macro_data.get("state"), risk_now)
+risk_daily = {}
+for _n, _h in port_ref["holdings"].items():
+    if _h.get("qty", 0) > 0 and safety.is_kr(_h.get("ticker")):
+        risk_daily[_h["ticker"]] = load_risk_daily(_h["ticker"])
+if safety.is_kr(user_input_ticker):
+    risk_daily[user_input_ticker] = load_risk_daily(user_input_ticker)
+    if display_name in port_ref["holdings"] and port_ref["holdings"][display_name].get("qty", 0) > 0:
+        port_ref["holdings"][display_name].setdefault("ticker", user_input_ticker)
+_current_px = {display_name: current_price} if safety.is_kr(user_input_ticker) else {}
+risk_exit_msgs = safety.run_exits(port=port_ref, state=risk_state, daily=risk_daily, current=_current_px,
+                                  regime=risk_regime, now=risk_now, fmt=fmt_price)
+risk_prices = safety.mark_prices(port_ref, risk_daily, _current_px)
+risk_breaker = safety.breaker_status(risk_state, port_ref, risk_prices, risk_daily, risk_regime, risk_now)
+risk_state.save()
+risk_open_risk = safety.open_risk_of(port_ref)
+risk_equity = safety.equity_of(port_ref, risk_prices)
+
+if display_name in port_ref["holdings"] and not safety.is_kr(port_ref["holdings"][display_name].get("ticker", user_input_ticker)):
     h_info = port_ref["holdings"][display_name]
     if h_info.get("qty", 0) > 0:
         tp_set = h_info.get("tp", 0)
@@ -940,6 +2252,8 @@ market_data = {
     "시장_거래규칙_및_세금": market_rules_note,
     "과거1년_유사패턴_실제승률": f"{hist_stats['win_rate']}% (평균 {hist_stats['avg_ret']:+.2f}%, {hist_stats['total']}회 발생)" if hist_stats else "데이터 부족",
     "매크로_시장스위치": f"{macro_data['badge']} - {macro_data['desc']}",
+    "시장_위험점수(분배일)": str(risk_regime),
+    "계좌_서킷브레이커": str(risk_breaker),
     "매크로_지표": macro_data["metrics"],
     "최신뉴스": news_list,
     "재무제표(펀더멘털)": financial_data
@@ -948,10 +2262,23 @@ market_data = {
 # ==========================================
 # 6. 메인 화면 분기
 # ==========================================
+def show_risk_banner():
+    for lvl, msg in risk_exit_msgs:
+        getattr(st, lvl)(msg)
+    zone_icon = {"GREEN": "🟢", "YELLOW": "🟡", "ORANGE": "🟠", "RED": "🔴", "UNKNOWN": "⚪"}[risk_regime.zone]
+    brk_icon = {"OK": "✅", "BLOCKED": "⛔", "HALTED": "⏸️"}[risk_breaker.status]
+    st.caption(
+        f"🛡️ 안전장치 | 시장 위험 {zone_icon} {risk_regime.zone} "
+        f"({'?' if risk_regime.score is None else risk_regime.score}점, 신규 위험 {risk_regime.risk_mult:.0%}) | "
+        f"서킷브레이커 {brk_icon} {risk_breaker.status}"
+        + (f" — {'; '.join(risk_breaker.reasons)}" if risk_breaker.reasons else "")
+        + f" | 총 오픈 리스크 {risk_open_risk / risk_equity:.1%} / 6%" if risk_equity > 0 else "")
+
 if app_mode == "📊 실시간 분석 모드":
     if auto_exit_msg:
         if auto_exit_msg[0] == "success": st.success(auto_exit_msg[1])
         else: st.error(auto_exit_msg[1])
+    show_risk_banner()
 
     m_c1, m_c2, m_c3, m_c4, m_c5 = st.columns([1.4, 1, 1, 1, 1])
     with m_c1:
@@ -1371,8 +2698,49 @@ if app_mode == "📊 실시간 분석 모드":
                 f"{' · 공격형 30% 정찰병 적용' if is_agg else ''})"
             )
 
+            ai_veto = "current_analysis" in st.session_state and (
+                "VETO" in st.session_state.current_analysis["final_dec"] or "거부" in st.session_state.current_analysis["final_dec"])
+            is_kr_stock = safety.is_kr(user_input_ticker)
+            if is_kr_stock:
+                g_plan, g_gate = safety.plan_buy(
+                    port=port, state=risk_state, name=display_name, ticker=user_input_ticker, price=current_price,
+                    stop=chosen_sl, daily=risk_daily.get(user_input_ticker), prices=risk_prices,
+                    breaker=risk_breaker, regime=risk_regime, now=risk_now, ai_veto=ai_veto,
+                    scout_fraction=0.3 if is_agg else 1.0, budget=invest_budget,
+                    extra_reviews=["신호등 빨간불 (먹을 폭 대비 위험 큼)"] if signal_status.startswith("빨간불") else None)
+                g_icon = {"GO": "🟢", "NO_GO": "🚫", "REVIEW_REQUIRED": "🟠"}[g_gate.decision]
+                st.markdown(f"**🛡️ 주문 전 게이트: {g_icon} {g_gate.decision}**")
+                st.caption(
+                    f"사이저 권장 **{g_plan.qty}주** (거래당 계좌 0.5% 위험 · 수량 결정: {g_plan.binding}"
+                    + (f" · {', '.join(g_plan.notes)}" if g_plan.notes else "") + ") | "
+                    f"손절 {fmt_price(g_plan.stop)} · 칼손절 {fmt_price(g_plan.hard_stop)} · "
+                    f"1차 목표(2R, 절반 매도) {fmt_price(g_plan.target1)}")
+                for b in g_gate.blocks:
+                    st.error(f"• {b}")
+                for r_ in g_gate.reviews:
+                    st.warning(f"• 검토 필요: {r_}")
+                review_ok = False
+                if g_gate.decision == "REVIEW_REQUIRED":
+                    review_ok = st.checkbox("위 내용을 확인했고 직접 판단해 진행합니다", key="gate_review_ok")
+
             o_col1, o_col2 = st.columns(2)
-            if o_col1.button("🔴 반자동 매수 + 익절/손절 예약", type="primary", use_container_width=True):
+            if is_kr_stock and o_col1.button("🔴 게이트 확인 후 매수 + 자동 청산 예약", type="primary", use_container_width=True):
+                allowed = g_gate.decision == "GO" or (g_gate.decision == "REVIEW_REQUIRED" and review_ok)
+                safety.log_signal(risk_now, user_input_ticker, current_price,
+                                  float(risk_daily[user_input_ticker]["PIVOT"].iloc[-1]) if risk_daily.get(user_input_ticker) is not None else 0.0,
+                                  g_plan, g_gate, risk_regime, risk_breaker, allowed and g_plan.qty > 0, account=_acct)
+                if not allowed:
+                    st.error("주문 전 게이트에서 막혔습니다. 위 사유를 확인하세요.")
+                else:
+                    err = safety.execute_buy(port=port, state=risk_state, name=display_name, ticker=user_input_ticker,
+                                             plan=g_plan, mode="공격형(칼손절)" if is_agg else "안정형(기본)",
+                                             now=risk_now, fmt=fmt_price, daily=risk_daily.get(user_input_ticker))
+                    if err:
+                        st.error(err)
+                    else:
+                        st.success(f"{g_plan.qty}주 매수 & 손절·칼손절·2R·트레일링 자동 청산 예약 완료!")
+                        time.sleep(0.5); st.rerun()
+            if (not is_kr_stock) and o_col1.button("🔴 반자동 매수 + 익절/손절 예약", type="primary", use_container_width=True):
                 if calc_qty <= 0:
                     st.error("한 종목 최대 비중(20%) 또는 최소 현금(20%) 제한에 도달해 추가 매수할 수 없습니다.")
                 elif port["cash"] >= est_total:
@@ -1398,7 +2766,13 @@ if app_mode == "📊 실시간 분석 모드":
                     st.error("모의 예수금이 부족합니다.")
 
             if o_col2.button("🔵 보유 전량 즉시 매도", use_container_width=True):
-                if cur_hold["qty"] > 0:
+                if cur_hold["qty"] > 0 and is_kr_stock:
+                    pnl = safety.execute_sell(port=port, state=risk_state, name=display_name, qty=cur_hold["qty"],
+                                              price=current_price, reason="수동 전량 매도", now=risk_now,
+                                              fmt=fmt_price, kind="🔵 수동 전량 매도")
+                    st.success(f"전량 매도 완료! (손익: {pnl:+,.0f}원, 수수료·세금 반영)")
+                    time.sleep(0.5); st.rerun()
+                elif cur_hold["qty"] > 0:
                     proceeds = cur_hold["qty"] * current_price
                     pnl = (current_price - cur_hold["avg_price"]) * cur_hold["qty"]
                     port["cash"] += proceeds
@@ -1716,6 +3090,7 @@ elif app_mode == "🗓️ 과거 시나리오 복기 및 비교":
 # ------------------------------------------
 elif app_mode == "💰 모의투자 트레이딩룸":
     st.subheader(f"💰 {display_name} 모의투자 트레이딩룸")
+    show_risk_banner()
     
     port = st.session_state.portfolio
     col_w1, col_w2, col_w3 = st.columns(3)
@@ -1777,7 +3152,30 @@ elif app_mode == "💰 모의투자 트레이딩룸":
         st.write(f"**예상 체결 금액:** {total_price:,.2f} {currency_symbol}")
         
         btn_col1, btn_col2 = st.columns(2)
-        if btn_col1.button("🔴 매수", type="primary"):
+        tr_kr = safety.is_kr(user_input_ticker)
+        if tr_kr:
+            tr_plan, tr_gate = safety.plan_buy(
+                port=port, state=risk_state, name=display_name, ticker=user_input_ticker, price=current_price,
+                stop=stop_loss, daily=risk_daily.get(user_input_ticker), prices=risk_prices,
+                breaker=risk_breaker, regime=risk_regime, now=risk_now)
+            st.caption(f"🛡️ 게이트 {tr_gate.decision} · 사이저 한도 {tr_plan.qty}주 ({tr_plan.binding}) · 손절 {fmt_price(tr_plan.stop)}")
+            for b in tr_gate.blocks + tr_gate.reviews:
+                st.caption(f"• {b}")
+        if tr_kr and btn_col1.button("🔴 매수", type="primary", key="tr_buy_kr"):
+            if tr_gate.decision != "GO":
+                st.error(f"주문 전 게이트 {tr_gate.decision}: 매수할 수 없습니다. (검토가 필요한 경우 실시간 분석 → 반자동 주문 탭에서 진행)")
+            else:
+                tr_plan.qty = min(order_qty, tr_plan.qty)
+                if order_qty > tr_plan.qty:
+                    st.warning(f"사이저 한도에 맞춰 {tr_plan.qty}주로 줄였습니다.")
+                err = safety.execute_buy(port=port, state=risk_state, name=display_name, ticker=user_input_ticker,
+                                         plan=tr_plan, mode="트레이딩룸 기본", now=risk_now, fmt=fmt_price,
+                                         daily=risk_daily.get(user_input_ticker))
+                if err: st.error(err)
+                else:
+                    st.success(f"{tr_plan.qty}주 매수 완료!")
+                    time.sleep(0.5); st.rerun()
+        if (not tr_kr) and btn_col1.button("🔴 매수", type="primary"):
             if port['cash'] >= total_price:
                 port['cash'] -= total_price
                 new_qty = holdings['qty'] + order_qty
@@ -1788,7 +3186,12 @@ elif app_mode == "💰 모의투자 트레이딩룸":
             else: st.error("예수금 부족.")
             
         if btn_col2.button("🔵 매도"):
-            if holdings['qty'] >= order_qty:
+            if tr_kr and holdings['qty'] >= order_qty:
+                pnl = safety.execute_sell(port=port, state=risk_state, name=display_name, qty=order_qty,
+                                          price=current_price, reason="수동 매도", now=risk_now, fmt=fmt_price)
+                st.success(f"{order_qty}주 매도 완료! (손익 {pnl:+,.0f}원)")
+                time.sleep(0.5); st.rerun()
+            elif holdings['qty'] >= order_qty:
                 port['cash'] += total_price
                 port['holdings'][display_name]['qty'] -= order_qty
                 if port['holdings'][display_name]['qty'] == 0:
@@ -1801,6 +3204,79 @@ elif app_mode == "💰 모의투자 트레이딩룸":
         st.markdown("---")
         st.markdown("### 📜 전체 모의투자 체결 및 자동 청산 기록")
         st.dataframe(pd.DataFrame(port["history"][::-1]), use_container_width=True, hide_index=True)
+
+# ------------------------------------------
+# [화면 8] v2.4 리스크 관리실
+# ------------------------------------------
+elif app_mode == "🛡️ 리스크 관리실":
+    st.subheader("🛡️ 리스크 관리실 (서킷브레이커 · 시장 위험 · 보유 종목 청산 계획)")
+    show_risk_banner()
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("총자산(평가)", f"{risk_equity:,.0f}원")
+    k2.metric("예수금", f"{port_ref['cash']:,.0f}원", f"현금 비중 {port_ref['cash'] / risk_equity:.0%}" if risk_equity else None)
+    k3.metric("총 오픈 리스크", f"{risk_open_risk / risk_equity:.2%}" if risk_equity else "-", "상한 6%", delta_color="off")
+    k4.metric("연속 손실", f"{risk_breaker.metrics.get('losing_streak', 0)}회", "2회면 24시간 휴식", delta_color="off")
+
+    st.markdown("#### ⛔ 서킷브레이커")
+    lim = {"day": ("오늘", safety.C.DAILY_LOSS_LIMIT), "week": ("이번 주", safety.C.WEEKLY_LOSS_LIMIT),
+           "month": ("이번 달", safety.C.MONTHLY_LOSS_LIMIT)}
+    b_cols = st.columns(3)
+    for i, (k, (lbl, lmt)) in enumerate(lim.items()):
+        snap = risk_state.snapshots.get(k)
+        chg = risk_breaker.metrics.get(k)
+        b_cols[i].metric(f"{lbl} 손익 (한도 {lmt:.0%})", f"{chg:+.2%}" if chg is not None else "-",
+                         f"기준 {snap[1]:,.0f}원" if snap else None, delta_color="off")
+    if risk_state.cooldown_until:
+        st.caption(f"연속 손실 쿨다운: {risk_state.cooldown_until[:16]} 까지")
+    if risk_state.reentry_block:
+        st.caption("손절 후 재진입 금지: " + ", ".join(f"{t} (~{d[:10]})" for t, d in risk_state.reentry_block.items()))
+
+    st.markdown("#### 🌡️ 시장 위험 점수 (KOSPI 분배일 · 이동평균)")
+    st.write(f"**{risk_regime.zone}** · {'?' if risk_regime.score is None else risk_regime.score}점 / 100 · 신규 매수 위험 {risk_regime.risk_mult:.0%}")
+    for r_ in risk_regime.reasons:
+        st.caption(f"• {r_}")
+    st.caption("0~25 GREEN(정상) · 26~45 YELLOW(위험 75%) · 46~65 ORANGE(위험 50% + 검토) · 66~ RED(신규 매수 중단 + 보유 청산)")
+
+    st.markdown("#### 📦 보유 종목 청산 계획")
+    rows = []
+    for n, h in port_ref["holdings"].items():
+        if h.get("qty", 0) <= 0:
+            continue
+        p = h.get("plan") or {}
+        px = risk_prices.get(n, h["avg_price"])
+        rows.append({"종목": n, "수량": h["qty"], "평단": f"{h['avg_price']:,.0f}", "현재가": f"{px:,.0f}",
+                     "수익률": f"{px / h['avg_price'] - 1:+.1%}" if h["avg_price"] else "-",
+                     "손절선": f"{h.get('sl', 0):,.0f}", "칼손절": f"{p.get('hard_stop', 0):,.0f}",
+                     "1차목표(2R)": f"{h.get('tp', 0):,.0f}", "1차 완료": "✅" if p.get("t1_done") else "",
+                     "보유일": p.get("bars_held", "-"),
+                     "관리": "안전장치" if safety.is_kr(h.get("ticker")) else "기존 익절/손절"})
+    if rows:
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    else:
+        st.caption("보유 종목이 없습니다.")
+    st.caption("청산 순서: 칼손절(장중 -8%) → 손절(종가) → 시장 RED → 1차 목표 2R 절반 매도 + 손절선 본전 → 3거래일 미반응 정리 → 데드크로스. 1차 목표 후에는 최고 종가 - 2.5×ATR 트레일링.")
+
+    st.markdown("#### 📒 청산 기록 · 신호 사후 채점")
+    if risk_state.closed_trades:
+        st.dataframe(pd.DataFrame(risk_state.closed_trades[::-1]), use_container_width=True, hide_index=True)
+    if st.button("📊 지난 매수 신호 채점 (signal postmortem)"):
+        import csv as _csv
+        if safety.signals_file(_acct).exists():
+            sig_rows = list(_csv.DictReader(safety.signals_file(_acct).open(encoding="utf-8")))
+            frames_pm = {t: load_risk_daily(t) for t in {r["ticker"] for r in sig_rows}}
+            graded = safety.journal.postmortem({t: f for t, f in frames_pm.items() if f is not None}, path=safety.signals_file(_acct))
+            if graded:
+                st.dataframe(pd.DataFrame(graded), use_container_width=True, hide_index=True)
+            else:
+                st.info("아직 채점할 만큼 시간이 지난 신호가 없습니다 (5거래일 필요).")
+        else:
+            st.info("아직 기록된 매수 신호가 없습니다. 반자동 주문 탭에서 매수 버튼을 누르면 GO/NO_GO 모두 기록됩니다.")
+
+    with st.expander("⚙️ 모의 계좌 초기화"):
+        st.caption(f"'{_acct}' 모의 계좌와 안전장치 기록(app_data/accounts/{_acct}/)을 처음 상태로 되돌립니다.")
+        if st.checkbox("정말 초기화합니다", key="reset_confirm") and st.button("초기화"):
+            st.session_state.portfolio = safety.reset_account(_acct)
+            st.rerun()
 
 # ------------------------------------------
 # [화면 7] 실시간 주주총회 Q&A 챗봇
