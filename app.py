@@ -38,7 +38,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.19 · 안전장치]")
+st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.25 · 안전장치]")
 
 
 # >>> ENGINE-SHARED START  (engine.py 가 여기부터 아래 END 표시까지 그대로 읽어서 씁니다. 이 표시 줄은 지우지 마세요)
@@ -48,7 +48,24 @@ st.markdown("### 🏛️ AI 투자 의사결정 워크스테이션 [PRO v2.19 ·
 # ╚══════════════════════════════════════════════════════════════════════╝
 
 # ───────────── 설정 (모든 규칙 숫자) ─────────────
-class C:
+# v2.25: 내 매매기준(⚙️) 값이 있으면 C.이름 을 읽을 때 그 값을 돌려줌 (없으면 아래 기본값 그대로)
+import threading as _rules_threading
+_RULES_TL = _rules_threading.local()     # 앱: 접속한 사람(스레드)마다 따로
+_RULES_GLOBAL = {}                       # 엔진: 프로그램 전체
+
+
+class _RulesMeta(type):
+    def __getattribute__(cls, name):
+        if name[:1] != "_":
+            ov = getattr(_RULES_TL, "ov", None)
+            if ov is None:
+                ov = _RULES_GLOBAL
+            if name in ov:
+                return ov[name]
+        return type.__getattribute__(cls, name)
+
+
+class C(metaclass=_RulesMeta):
     # ───────────── 감시 종목 (yfinance 코드 → 이름) ─────────────
     WATCHLIST = {
         "005930.KS": "삼성전자",
@@ -123,6 +140,148 @@ class C:
     TRADES_FILE = DATA_DIR / "trades.csv"                  # 체결 기록
     SIGNALS_FILE = DATA_DIR / "signals.csv"                # 신호 사후 기록 (채택·거절 모두)
     RUN_LOCK_FILE = DATA_DIR / "run.lock"                  # 동시 실행 방지
+
+
+# ───────────── v2.25 ⚙️ 내 매매기준 (계좌마다 다르게) ─────────────
+# 앱 '⚙️ 내 매매기준' 화면에서 저장 → app_data/accounts/<계좌>/my_rules.json
+# 파일이 없거나 값이 이상하면 → 아래 기본값(지금까지 쓰던 숫자). 범위를 벗어난 값은 최소~최대로 잘라서 씀.
+# 앱(여러 친구가 동시에 접속)에서는 '그 사람 화면'에만, 엔진에서는 엔진 전체에 적용돼요.
+
+USER_RULES_FILE = "my_rules.json"
+# key, 묶음, 이름, 단위(%면 화면에 ×100), 기본값, 최소, 최대, 한 칸, 설명
+USER_RULE_SPECS = [
+    ("max_weight", "💰 돈 나누기", "한 종목에 최대", "%", 0.20, 0.05, 0.30, 0.01,
+     "한 종목을 계좌의 몇 %까지 살지. 작을수록 여러 종목에 나눠 담아요."),
+    ("min_cash", "💰 돈 나누기", "항상 남겨 둘 현금", "%", 0.20, 0.0, 0.50, 0.05,
+     "이만큼은 늘 현금으로 둬요. 클수록 안전하지만 덜 벌어요."),
+    ("risk_per_trade", "💰 돈 나누기", "한 번 매매에 걸 위험", "%", 0.005, 0.002, 0.015, 0.001,
+     "손절에 걸리면 계좌의 몇 %를 잃을지. 이걸로 사는 수량이 정해져요."),
+    ("max_new_per_day", "💰 돈 나누기", "하루 새로 살 최대 종목 수", "개", 5, 1, 10, 1,
+     "엔진이 하루에 새로 사는 종목 수 상한이에요."),
+    ("hard_stop", "🛑 손절·익절", "칼손절 (산 값에서 빠지면 바로 팔기)", "%", 0.08, 0.03, 0.15, 0.01,
+     "이만큼 빠지면 무조건 팔아요. 손절폭이 이보다 넓은 종목은 아예 안 사요."),
+    ("target1_r", "🛑 손절·익절", "1차 익절 위치 (손절폭의 몇 배)", "배", 2.0, 1.0, 4.0, 0.5,
+     "손절폭이 5%고 2배면 +10%에서 1차 익절해요."),
+    ("target1_sell", "🛑 손절·익절", "1차 익절 때 팔 비율", "%", 0.5, 0.25, 1.0, 0.25,
+     "1차 익절 가격에서 보유 수량 중 이만큼 팔아요. 나머지는 트레일링으로 따라가요."),
+    ("trail_atr", "🛑 손절·익절", "트레일링 여유 (ATR 몇 배)", "배", 2.5, 1.5, 4.0, 0.5,
+     "1차 익절 뒤 최고가에서 이만큼 내려오면 팔아요. 클수록 오래 들고 가요."),
+    ("timeout_days", "🛑 손절·익절", "반응 없으면 며칠 뒤 정리", "일", 3, 2, 10, 1,
+     "산 뒤 이 기간 동안 거의 안 오르면 정리해요."),
+    ("daily_loss", "🌧️ 시장이 나쁠 때", "하루 손실이 이만큼이면 그날 매매 정지", "%", 0.02, 0.01, 0.05, 0.005,
+     "오늘 시작 자산 대비 손실 한도예요 (서킷브레이커)."),
+    ("crash_stop", "🌧️ 시장이 나쁠 때", "코스피가 이만큼 빠지면 그날 새 매수 멈춤", "%", 0.015, 0.005, 0.04, 0.005,
+     "장중 코스피 하락폭 기준이에요."),
+    ("breadth_min", "🌧️ 시장이 나쁠 때", "시장 폭이 이 % 넘으면 관망 날도 매매", "%", 0.40, 0.25, 0.70, 0.05,
+     "50일선 위 종목 비율이에요. 높일수록 까다롭게 골라요."),
+    ("flip_size", "🌧️ 시장이 나쁠 때", "관망→매매로 바뀐 날 비중", "%", 0.5, 0.25, 1.0, 0.25,
+     "평소 수량의 몇 %만 살지."),
+    ("scout_size", "🌧️ 시장이 나쁠 때", "관망일 정찰 비중 (0이면 안 함)", "%", 0.5, 0.0, 1.0, 0.25,
+     "관망인 날에도 스캐너 돌파 종목을 평소의 몇 %만큼 사 볼지."),
+    ("use_scanner", "🔎 종목 고르기 (장중 스캐너)", "장중 스캐너 돌파 종목도 사기", "bool", True, None, None, None,
+     "끄면 아침 계획 종목만 사요 (스캐너 알림은 계속 와요)."),
+    ("use_leaders", "🔎 종목 고르기 (장중 스캐너)", "시장 폭 좋은 날 주도주도 사기", "bool", True, None, None, None,
+     "끄면 주도주는 안 사요."),
+    ("scan_vcp_min", "🔎 종목 고르기 (장중 스캐너)", "VCP 점수 최소", "점", 50, 30, 80, 5,
+     "높일수록 모양이 더 예쁜 종목만 골라요 (덜 사요)."),
+    ("scan_vol_min", "🔎 종목 고르기 (장중 스캐너)", "거래량 최소 (평소의 몇 배)", "배", 1.5, 1.0, 3.0, 0.1,
+     "돌파할 때 거래량이 평소보다 이만큼 많아야 해요."),
+    ("scan_max_add", "🔎 종목 고르기 (장중 스캐너)", "스캐너로 하루 추가할 최대 종목 수", "개", 2, 0, 5, 1,
+     "0이면 스캐너 종목은 안 사요."),
+    ("exclude", "🔎 종목 고르기 (장중 스캐너)", "절대 안 살 종목 (6자리 코드, 쉼표로)", "list", [], None, None, None,
+     "예: 005930, 000660 — 여기 적은 종목은 엔진이 안 사요."),
+]
+USER_RULE_DEFAULTS = {s[0]: s[4] for s in USER_RULE_SPECS}
+USER_RULE_PRESETS = {
+    "🐢 안전형": {"max_weight": 0.10, "min_cash": 0.40, "risk_per_trade": 0.003, "max_new_per_day": 2,
+                 "hard_stop": 0.06, "target1_r": 2.0, "target1_sell": 0.5, "trail_atr": 2.0, "timeout_days": 3,
+                 "daily_loss": 0.01, "crash_stop": 0.01, "breadth_min": 0.50, "flip_size": 0.25, "scout_size": 0.0,
+                 "scan_vcp_min": 60, "scan_vol_min": 2.0, "scan_max_add": 1},
+    "⚖️ 기본": dict(USER_RULE_DEFAULTS),
+    "🐇 공격형": {"max_weight": 0.25, "min_cash": 0.10, "risk_per_trade": 0.008, "max_new_per_day": 6,
+                 "hard_stop": 0.10, "target1_r": 2.5, "target1_sell": 0.25, "trail_atr": 3.0, "timeout_days": 5,
+                 "daily_loss": 0.03, "crash_stop": 0.025, "breadth_min": 0.35, "flip_size": 0.75, "scout_size": 0.75,
+                 "scan_vcp_min": 40, "scan_vol_min": 1.3, "scan_max_add": 3},
+}
+
+
+def clean_user_rules(raw) -> dict:
+    """저장된 값 → 기본값 위에 덮고, 범위 밖이면 잘라 냄. 이상한 값은 기본값."""
+    import re as _re
+    out = dict(USER_RULE_DEFAULTS)
+    raw = raw if isinstance(raw, dict) else {}
+    for key, _g, _n, unit, dft, lo, hi, step, _h in USER_RULE_SPECS:
+        if key not in raw:
+            continue
+        v = raw[key]
+        try:
+            if unit == "bool":
+                out[key] = bool(v)
+            elif unit == "list":
+                items = v if isinstance(v, list) else str(v).split(",")
+                codes = []
+                for x in items:
+                    m = _re.search(r"\d{6}", str(x))
+                    if m and m.group(0) not in codes:
+                        codes.append(m.group(0))
+                out[key] = codes[:50]
+            else:
+                f = float(v)
+                if f != f:            # NaN
+                    continue
+                f = min(hi, max(lo, f))
+                f = lo + round((f - lo) / step) * step
+                f = min(hi, max(lo, f))
+                out[key] = int(round(f)) if isinstance(dft, int) else round(f, 4)
+        except Exception:
+            pass
+    return out
+
+
+def user_rules_file(account: str) -> Path:
+    return account_dir(account) / USER_RULES_FILE
+
+
+def load_user_rules(account: str) -> dict:
+    f = user_rules_file(account)
+    try:
+        if f.exists():
+            d = json.loads(f.read_text(encoding="utf-8"))
+            return clean_user_rules(d.get("rules", d) if isinstance(d, dict) else {})
+    except Exception:
+        pass
+    return dict(USER_RULE_DEFAULTS)
+
+
+def save_user_rules(account: str, rules: dict) -> dict:
+    r = clean_user_rules(rules)
+    f = user_rules_file(account)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"version": 1, "saved_at": datetime.now().isoformat(timespec="seconds"),
+                               "rules": r}, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(f)
+    return r
+
+
+def user_rules_to_c(r: dict) -> dict:
+    """내 매매기준 → class C 숫자들."""
+    return {"MAX_WEIGHT": r["max_weight"], "MIN_CASH_RATIO": r["min_cash"], "RISK_PER_TRADE": r["risk_per_trade"],
+            "HARD_STOP_PCT": r["hard_stop"], "MAX_STOP_PCT": r["hard_stop"],
+            "TARGET1_R": r["target1_r"], "MIN_REWARD_RISK": min(2.0, r["target1_r"]),
+            "TARGET1_SELL_FRACTION": r["target1_sell"], "TRAIL_ATR_MULT": r["trail_atr"],
+            "TIMEOUT_DAYS": int(r["timeout_days"]), "DAILY_LOSS_LIMIT": -abs(r["daily_loss"])}
+
+
+def set_user_rules(rules: dict | None, this_thread_only: bool = True):
+    """C.MAX_WEIGHT 같은 값을 내 매매기준으로 바꿔 보이게 함.
+    앱: this_thread_only=True → 지금 이 사람 화면(스레드)에만. 엔진: False → 엔진 전체."""
+    ov = user_rules_to_c(clean_user_rules(rules)) if rules is not None else {}
+    if this_thread_only:
+        _RULES_TL.ov = ov
+    else:
+        _RULES_GLOBAL.clear()
+        _RULES_GLOBAL.update(ov)
 
 
 # ───────────── 브로커 (모의 계좌 · 토스증권 자리) · 호가 단위 ─────────────
@@ -817,7 +976,7 @@ def evaluate_exit(plan: TradePlan, qty: int, bar: dict, bar_date: str, regime_zo
     if not plan.t1_done and h >= plan.target1:
         part = int(qty * C.TARGET1_SELL_FRACTION) or qty      # 1주뿐이면 전량
         fill = max(o, plan.target1)                           # 갭상승이면 시가에 체결
-        d.actions.append(ExitAction(part, fill, f"1차 목표 {C.TARGET1_R:.0f}R 도달 ({fill:,.0f})", part >= qty))
+        d.actions.append(ExitAction(part, fill, f"1차 목표 {C.TARGET1_R:g}R 도달 ({fill:,.0f})", part >= qty))
         remaining -= part
         plan.t1_done = True
         plan.stop = max(plan.stop, round_to_tick(plan.entry + round_trip_cost(plan.entry), up=True))
@@ -1422,7 +1581,7 @@ def log_signal(now, ticker, price, pivot, plan, gate, regime, breaker, executed,
 # 앱 본문에서는 safety.이름 으로 부릅니다 (예전 import app_safety as safety 와 똑같이 쓰려고)
 # <<< ENGINE-SHARED END
 import types as _types
-safety = _types.SimpleNamespace(**{_n: globals()[_n] for _n in ['C', 'is_kr_ticker', 'clean_account_name', 'account_dir', 'signals_file', 'load_portfolio', 'save_portfolio', 'load_state', 'reset_account', 'prepare_daily', 'combined_regime', 'mark_prices', 'equity_of', 'open_risk_of', 'breaker_status', 'plan_buy', 'execute_buy', 'execute_sell', 'run_exits', 'log_signal', 'BotState', 'TradePlan']})
+safety = _types.SimpleNamespace(**{_n: globals()[_n] for _n in ['C', 'is_kr_ticker', 'clean_account_name', 'account_dir', 'signals_file', 'load_portfolio', 'save_portfolio', 'load_state', 'reset_account', 'prepare_daily', 'combined_regime', 'mark_prices', 'equity_of', 'open_risk_of', 'breaker_status', 'plan_buy', 'execute_buy', 'execute_sell', 'run_exits', 'log_signal', 'BotState', 'TradePlan', 'load_user_rules', 'save_user_rules', 'clean_user_rules', 'set_user_rules']})
 safety.journal = _types.SimpleNamespace(postmortem=postmortem)
 safety.is_kr = is_kr_ticker
 
@@ -1433,6 +1592,8 @@ _acct = safety.clean_account_name(st.sidebar.text_input(
 if st.session_state.get("account_name") != _acct:
     st.session_state.account_name = _acct
     st.session_state.pop("portfolio", None)
+# v2.25: 이 계좌의 ⚙️ 내 매매기준을 이 사람 화면에만 적용 (친구 화면엔 영향 없음)
+safety.set_user_rules(safety.load_user_rules(_acct), this_thread_only=True)
 
 with st.sidebar.expander("🔔 디스코드 알림", expanded=False):
     st.toggle("알림 켜기", value=st.session_state.get("discord_on", True), key="discord_on",
@@ -2326,6 +2487,7 @@ MENU_LIST = [
     "🧪 전략 검증실",
     "🔄 보유 vs 갈아타기",
     "🛡️ 리스크 관리실",
+    "⚙️ 내 매매기준",
     "📚 주식 초보 보조지표 공부방"
 ]
 
@@ -4277,6 +4439,111 @@ def _sw_step(num, text):
                 f"text-align:center;line-height:26px;margin-right:8px'>{num}</span>{text}</div>", unsafe_allow_html=True)
 
 
+# ------------------------------------------
+# [화면] v2.25 ⚙️ 내 매매기준 — 계좌마다 매매 규칙을 다르게
+# ------------------------------------------
+def _rule_to_ui(spec, v):
+    unit = spec[3]
+    if unit == "list":
+        return ", ".join(v or [])
+    return round(v * 100, 2) if unit == "%" else v
+
+
+def _rule_from_ui(spec, v):
+    return v / 100 if spec[3] == "%" else v
+
+
+def _rule_text(spec, v):
+    unit = spec[3]
+    if unit == "bool":
+        return "켬" if v else "끔"
+    if unit == "list":
+        return ", ".join(v) if v else "없음"
+    if unit == "%":
+        return f"{v * 100:g}%"
+    return f"{v:g}{unit}"
+
+
+def render_my_rules_page():
+    st.subheader("⚙️ 내 매매기준")
+    st.caption(f"계좌 **'{_acct}'** 전용 규칙이에요. 친구마다 다르게 정하면, 같은 앱을 써도 서로 다른 종목을 "
+               "다른 때에 사고팔게 돼요. 처음엔 위의 3가지 중 하나만 골라도 충분해요.")
+    saved = safety.load_user_rules(_acct)
+    pfx = f"rule_{_acct}_"
+    for s in USER_RULE_SPECS:          # 처음 열 때(또는 다른 메뉴 다녀온 뒤) 저장된 값으로 화면 채움
+        if pfx + s[0] not in st.session_state:
+            st.session_state[pfx + s[0]] = _rule_to_ui(s, saved[s[0]])
+
+    st.markdown("**① 스타일 고르기** (누르면 아래 값이 바뀌어요. 아직 저장 전이에요)")
+    cols = st.columns(len(USER_RULE_PRESETS))
+    for col, (pname, pv) in zip(cols, USER_RULE_PRESETS.items()):
+        if col.button(pname, use_container_width=True, key=f"preset_{pname}"):
+            for s in USER_RULE_SPECS:
+                if s[0] in pv:
+                    st.session_state[pfx + s[0]] = _rule_to_ui(s, pv[s[0]])
+            st.rerun()
+
+    st.markdown("**② 하나씩 바꾸기** (궁금하면 ❔에 마우스를 올려 보세요)")
+    groups = []
+    for s in USER_RULE_SPECS:
+        if s[1] not in groups:
+            groups.append(s[1])
+    for g in groups:
+        with st.expander(g, expanded=(g == groups[0])):
+            for s in [x for x in USER_RULE_SPECS if x[1] == g]:
+                key, _g, label, unit, dft, lo, hi, step, hlp = s
+                k = pfx + key
+                dft_txt = _rule_text(s, dft)
+                if unit == "bool":
+                    st.toggle(label, key=k, help=f"{hlp} (기본: {dft_txt})")
+                elif unit == "list":
+                    st.text_input(label, key=k, help=f"{hlp} (기본: 없음)", placeholder="예: 005930, 000660")
+                elif isinstance(dft, int):
+                    st.slider(f"{label} ({unit})", int(lo), int(hi), step=int(step), key=k,
+                              help=f"{hlp} (기본: {dft_txt})")
+                else:
+                    ui_lo, ui_hi, ui_step = _rule_to_ui(s, lo), _rule_to_ui(s, hi), _rule_to_ui(s, step)
+                    st.slider(f"{label} ({unit})", float(ui_lo), float(ui_hi), step=float(ui_step), key=k,
+                              format="%.1f" if ui_step < 1 else "%.0f", help=f"{hlp} (기본: {dft_txt})")
+
+    new = {}
+    for s in USER_RULE_SPECS:
+        v = st.session_state.get(pfx + s[0])
+        new[s[0]] = v if s[3] in ("bool", "list") else _rule_from_ui(s, v)
+    new = safety.clean_user_rules(new)
+
+    diff = [s for s in USER_RULE_SPECS if new[s[0]] != USER_RULE_DEFAULTS[s[0]]]
+    unsaved = new != saved
+    st.markdown("**③ 저장하기**")
+    if diff:
+        st.dataframe(pd.DataFrame([{"항목": s[2], "기본": _rule_text(s, USER_RULE_DEFAULTS[s[0]]),
+                                    "내 값": _rule_text(s, new[s[0]])} for s in diff]),
+                     hide_index=True, use_container_width=True)
+    else:
+        st.info("지금은 전부 기본값이에요.")
+    if new["max_weight"] * 100 > (1 - new["min_cash"]) * 100:
+        st.warning("한 종목 최대 비중이 투자 가능한 돈(현금 남기고 남은 돈)보다 커요. 실제로는 남은 돈만큼만 사요.")
+    if new["hard_stop"] < 0.05:
+        st.warning("칼손절이 5%보다 좁으면 손절폭이 넓은 종목은 거의 못 사요.")
+    b1, b2 = st.columns(2)
+    if b1.button("💾 저장", type="primary", use_container_width=True, disabled=not unsaved):
+        try:
+            safety.save_user_rules(_acct, new)
+            safety.set_user_rules(new, this_thread_only=True)
+            st.success("저장했어요! 앱은 바로, 엔진은 다음 시작(평일 아침 자동 시작)부터 이 기준을 써요.")
+            unsaved = False
+        except Exception as e:
+            st.error(f"저장 실패: {e}")
+    if b2.button("↩️ 기본값으로 되돌리기", use_container_width=True):
+        for s in USER_RULE_SPECS:
+            st.session_state[pfx + s[0]] = _rule_to_ui(s, USER_RULE_DEFAULTS[s[0]])
+        st.rerun()
+    if unsaved:
+        st.caption("⚠️ 바꾼 값이 아직 저장 안 됐어요.")
+    st.caption("ℹ️ 지금 켜져 있는 엔진은 아침에 읽은 기준을 그대로 써요. 바로 적용하려면 엔진을 껐다 켜면 돼요. "
+               f"저장 위치: app_data/accounts/{_acct}/my_rules.json")
+
+
 def render_swap_page():
     # ── v2.24 보유 vs 갈아타기: 1~3개월 스윙. 같은 가상 미래 위에서 '계속 보유'와 '지금 팔고 후보 매수'를 비교 ──
     import swap as swap_lab
@@ -5948,6 +6215,9 @@ elif app_mode == "🧪 전략 검증실":
 # ------------------------------------------
 elif app_mode == "🔄 보유 vs 갈아타기":
     render_swap_page()
+
+elif app_mode == "⚙️ 내 매매기준":
+    render_my_rules_page()
 
 elif app_mode == "🛡️ 리스크 관리실":
     st.subheader("🛡️ 리스크 관리실 (서킷브레이커 · 시장 위험 · 보유 종목 청산 계획)")
